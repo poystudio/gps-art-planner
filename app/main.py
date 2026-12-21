@@ -626,6 +626,24 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
     return full, diag
 
 
+def route_length(G: nx.MultiGraph, nodes: list[int]) -> float:
+    """Calculate total physical length of a node path in metres."""
+    total = 0.0
+    for u, v in zip(nodes[:-1], nodes[1:]):
+        edges = G.get_edge_data(u, v) or {}
+        if edges:
+            total += min(float(data.get("length", 0.0)) for data in edges.values())
+    return total
+
+
+def route_coords(G: nx.MultiGraph, nodes: list[int]) -> list[tuple[float, float]]:
+    """Convert graph node IDs to (latitude, longitude) coordinates."""
+    return [
+        (float(G.nodes[node]["y"]), float(G.nodes[node]["x"]))
+        for node in nodes
+    ]
+
+
 def generate_route(
     center: str = Form(...),
     distance_km: float = Form(...),

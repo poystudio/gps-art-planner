@@ -61,26 +61,70 @@ def search_images(q: str = "", limit: int = 12) -> dict[str, Any]:
     if not q:
         raise HTTPException(400, "検索語を入力してください")
     limit = max(1, min(limit, 20))
-    # Prefer simple illustration/silhouette files, but leave final choice to the user.
-    search_term = f'{q} (silhouette OR illustration OR icon OR vector)'
-    data = commons_api({
-        "generator": "search", "gsrsearch": f'filetype:bitmap {search_term}',
-        "gsrnamespace": 6, "gsrlimit": limit,
-        "prop": "imageinfo", "iiprop": "url|extmetadata", "iiurlwidth": 480,
+
+    # Do not append a broad OR expression such as
+    # "(silhouette OR illustration OR icon OR vector)". Commons may then
+    # rank generic matches highly and make different user keywords appear
+    # to return almost identical results. Search the user's actual words.
+    search_term = f"filetype:bitmap {q}"
+    search_data = commons_api({
+        "list": "search",
+        "srsearch": search_term,
+        "srnamespace": 6,
+        "srwhat": "text",
+        "srlimit": limit,
     })
-    pages = (data.get("query") or {}).get("pages") or {}
+    matches = (search_data.get("query") or {}).get("search") or []
+
+    # Fallback to an unfiltered full-text search if the bitmap filter is too
+    # restrictive for this term.
+    if not matches:
+        search_term = q
+        search_data = commons_api({
+            "list": "search",
+            "srsearch": search_term,
+            "srnamespace": 6,
+            "srwhat": "text",
+            "srlimit": limit,
+        })
+        matches = (search_data.get("query") or {}).get("search") or []
+
+    titles = [item.get("title", "") for item in matches if item.get("title")]
+    if not titles:
+        return {"results": [], "query": q, "search_query": search_term,
+                "source": "Wikimedia Commons"}
+
+    # Fetch image URLs and license metadata separately. Keep the search API's
+    # relevance order rather than relying on the order of query.pages.
+    image_data = commons_api({
+        "titles": "|".join(titles),
+        "prop": "imageinfo",
+        "iiprop": "url|extmetadata|mime",
+        "iiurlwidth": 480,
+    })
+    pages = (image_data.get("query") or {}).get("pages") or {}
+    pages_by_title = {page.get("title"): page for page in pages.values()}
+
     results = []
-    for page in pages.values():
+    for title in titles:
+        page = pages_by_title.get(title)
+        if not page:
+            continue
         info = (page.get("imageinfo") or [{}])[0]
+        mime = info.get("mime", "")
+        if not mime.startswith("image/"):
+            continue
         meta = info.get("extmetadata") or {}
+
         def meta_value(k: str) -> str:
             return str((meta.get(k) or {}).get("value", ""))[:500]
+
         thumb = info.get("thumburl") or info.get("url")
         original = info.get("url")
         if not thumb or not original:
             continue
         results.append({
-            "title": page.get("title", ""),
+            "title": title,
             "thumbnail": thumb,
             "url": original,
             "page": info.get("descriptionurl", ""),
@@ -88,7 +132,9 @@ def search_images(q: str = "", limit: int = 12) -> dict[str, Any]:
             "artist": meta_value("Artist"),
             "credit": meta_value("Credit"),
         })
-    return {"results": results, "query": q, "source": "Wikimedia Commons"}
+
+    return {"results": results, "query": q, "search_query": search_term,
+            "source": "Wikimedia Commons"}
 
 
 def decode_image(data: bytes) -> np.ndarray:

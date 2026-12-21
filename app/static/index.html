@@ -43,7 +43,7 @@
   <section class="panel">
     <h2>1. 図形を選ぶ</h2>
     <label for="keyword">言葉から画像を検索</label>
-    <div class="row"><input id="keyword" type="text" placeholder="例：猫、ハート、富士山" /><button id="searchBtn">画像検索</button></div>
+    <div class="row"><input id="keyword" type="text" placeholder="例：猫 シルエット、ハート イラスト、富士山" /><button id="searchBtn">画像検索</button></div>
     <p class="hint">Wikimedia Commonsから候補を検索します。黒いシルエット・白背景の画像が適しています。</p>
     <div id="results"></div>
     <h3>または画像をアップロード</h3>
@@ -101,7 +101,7 @@
     const q = $('keyword').value.trim(); if(!q) return setStatus('検索語を入力してください。');
     $('searchBtn').disabled=true; $('results').innerHTML=''; setStatus('画像を検索しています…');
     try {
-      const r=await fetch('/api/search-images?q='+encodeURIComponent(q)); if(!r.ok) throw new Error(await parseError(r));
+      const r=await fetch('/api/search-images?q='+encodeURIComponent(q),{cache:'no-store'}); if(!r.ok) throw new Error(await parseError(r));
       const data=await r.json();
       if(!data.results.length){ setStatus('画像が見つかりませんでした。別の言葉で検索してください。'); return; }
       data.results.forEach((item)=>{

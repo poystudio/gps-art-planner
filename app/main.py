@@ -10,6 +10,7 @@ import threading
 from typing import Any
 from urllib.parse import urlparse, urlsplit, urlunsplit, parse_qsl, urlencode
 import base64
+import hashlib
 
 import cv2
 import gpxpy
@@ -38,14 +39,19 @@ COMMONS_HEADERS = {
 app = FastAPI(title="GPS Art Planner", version="0.1.0")
 app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), name="static")
 
-# Small in-process cache. It is intentionally disposable; Render's free filesystem is ephemeral.
+# Graph cache: memory first, then Render's temporary filesystem. The filesystem
+# cache survives ordinary requests but is not guaranteed to survive restarts/redeploys.
 _graph_cache: dict[tuple[int, int, int], tuple[float, nx.MultiDiGraph]] = {}
-# OSMnx appends /interpreter to each base URL. The default endpoint can
-# occasionally refuse connections or be overloaded, so try alternatives.
+GRAPH_CACHE_DIR = os.getenv("GRAPH_CACHE_DIR", "/tmp/gps-art-planner-graphs")
+os.makedirs(GRAPH_CACHE_DIR, exist_ok=True)
+
+# OSMnx appends /interpreter to these base URLs. kumi.systems is the former
+# hostname of the Private.coffee instance, so do not list both as independent
+# fallbacks. The NCHC hostname previously used here did not resolve.
 _DEFAULT_OVERPASS_ENDPOINTS = [
-    "https://overpass.kumi.systems/api",
+    "https://maps.mail.ru/osm/tools/overpass/api",
+    "https://overpass.private.coffee/api",
     "https://overpass-api.de/api",
-    "https://overpass.nchc.org.tw/api",
 ]
 OVERPASS_ENDPOINTS = [
     value.strip().rstrip("/")
@@ -294,18 +300,40 @@ def shape_from_url(title: str = Form(...)) -> dict[str, Any]:
     return {"points": points.tolist(), "preview": base64.b64encode(preview).decode("ascii")}
 
 
+def _graph_cache_path(key: tuple[int, int, int]) -> str:
+    token = hashlib.sha1("_".join(map(str, key)).encode("ascii")).hexdigest()
+    return os.path.join(GRAPH_CACHE_DIR, f"walk-{token}.graphml")
+
+
 def get_graph(lat: float, lon: float, radius_m: int) -> nx.MultiDiGraph:
     key = (round(lat * 1000), round(lon * 1000), radius_m)
     cached = _graph_cache.get(key)
-    if cached and time.time() - cached[0] < 6 * 3600:
+    if cached and time.time() - cached[0] < 24 * 3600:
         return cached[1]
+
+    # Try the on-disk GraphML cache before contacting any public Overpass server.
+    graph_path = _graph_cache_path(key)
+    if os.path.isfile(graph_path):
+        try:
+            graph = ox.load_graphml(graph_path)
+            if len(graph) > 0 and graph.number_of_edges() > 0:
+                _graph_cache[key] = (time.time(), graph)
+                return graph
+        except Exception:
+            try:
+                os.remove(graph_path)
+            except OSError:
+                pass
 
     ox.settings.use_cache = True
     ox.settings.log_console = False
-    ox.settings.requests_timeout = 120
-    # OSMnx settings are process-global. Serialize endpoint switching so that
-    # simultaneous requests cannot change the endpoint mid-download.
+    ox.settings.requests_timeout = 180
+    ox.settings.cache_folder = os.path.join(GRAPH_CACHE_DIR, "http-cache")
+    os.makedirs(ox.settings.cache_folder, exist_ok=True)
+
     failures: list[str] = []
+    # OSMnx settings are process-global. Serialize endpoint switching and graph
+    # download so concurrent requests cannot change the endpoint mid-query.
     with _overpass_lock:
         for endpoint in OVERPASS_ENDPOINTS:
             try:
@@ -318,19 +346,30 @@ def get_graph(lat: float, lon: float, radius_m: int) -> nx.MultiDiGraph:
                     simplify=True,
                     retain_all=False,
                 )
+                if graph is None or len(graph) == 0 or graph.number_of_edges() == 0:
+                    raise RuntimeError("Overpass returned an empty walking network")
+
+                # Save the parsed graph, not just the raw HTTP response. This makes
+                # repeated route generation for the same area independent of Overpass.
+                try:
+                    ox.save_graphml(graph, filepath=graph_path)
+                except Exception:
+                    # A cache write failure must not invalidate a valid graph.
+                    pass
+
                 _graph_cache[key] = (time.time(), graph)
-                # Keep only a few in-memory areas on a small free instance.
                 while len(_graph_cache) > 3:
                     _graph_cache.pop(next(iter(_graph_cache)))
                 return graph
             except Exception as e:
-                failures.append(f"{endpoint}: {type(e).__name__}: {e}")
+                message = str(e).replace("\n", " ")[:500]
+                failures.append(f"{endpoint}: {type(e).__name__}: {message}")
 
-    details = " | ".join(failures[-3:])
+    details = " | ".join(failures)
     raise HTTPException(
         502,
-        "道路データサーバー（Overpass）に接続できませんでした。複数の接続先を試しましたが失敗しました。"
-        "少し時間をおいて再試行してください。仲間内で継続利用する場合は、地域データの事前キャッシュも検討してください。"
+        "徒歩道路データを取得できませんでした。公開Overpassサーバー側の障害、またはRenderからの接続制限の可能性があります。"
+        "少し時間をおいて再試行してください。既に取得済みの地域はキャッシュから利用できます。"
         f" 詳細: {details}",
     )
 

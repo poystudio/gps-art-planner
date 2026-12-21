@@ -619,9 +619,7 @@ def _resample_closed_outline(shape: np.ndarray, count: int = 16) -> np.ndarray:
 def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
                     center_lon: float, scale_m: float,
                     rotation_rad: float = 0.0) -> tuple[list[int] | None, dict[str, Any]]:
-    """Route a simplified closed outline without traversing any road edge twice."""
-    # Reduce 66 image samples to 16 equal-distance waypoints. Crucially, all
-    # subsequent snapping and segment scoring use this same resampled array.
+    """Build a closed outline route; reusing road segments is allowed but penalized."""
     route_shape = _resample_closed_outline(shape, count=16)
     diag: dict[str, Any] = {
         "scale_m": round(float(scale_m), 1),
@@ -651,26 +649,23 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
         diag["exception"] = f"{type(e).__name__}: {str(e)[:250]}"
         return None, diag
 
-    # Preserve waypoint-to-segment correspondence: do not delete/reindex
-    # samples. Adjacent equal snaps are allowed and simply form zero-length legs.
     diag["unique_nodes"] = len(set(snapped))
     if len(set(snapped)) < 5:
         diag["status"] = "too_few_unique_snap_nodes"
         return None, diag
 
-
     def build_order(order: list[int]):
-        used_edges: set[tuple[int, int]] = set()
+        # Count traversals by undirected endpoint pair. Reuse is legal, but its
+        # cost rises so the router prefers fresh parallel streets when practical.
+        edge_uses: dict[tuple[int, int], int] = {}
         full: list[int] = []
-        total_length = 0.0
-
         for leg_index in range(len(order)):
             sample_i = order[leg_index]
             sample_j = order[(leg_index + 1) % len(order)]
             start_node = snapped[sample_i]
             end_node = snapped[sample_j]
             if start_node == end_node:
-                return None, None, {"status": "collapsed_waypoint_leg", "failed_leg": leg_index}
+                continue
 
             seg_a = target_xy[sample_i]
             seg_b = target_xy[sample_j]
@@ -679,48 +674,60 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
                 edge_items = edge_data.values() if edge_data and all(
                     isinstance(value, dict) for value in edge_data.values()
                 ) else [edge_data]
+                pair = (min(u, v), max(u, v))
                 mx = ((float(G.nodes[u]["x"]) + float(G.nodes[v]["x"])) / 2 - center_lon) * m_per_lon
                 my = ((float(G.nodes[u]["y"]) + float(G.nodes[v]["y"])) / 2 - center_lat) * m_per_lat
                 deviation = _point_segment_distance(mx, my, *seg_a, *seg_b)
-                return min(float(attrs.get("length", 1.0)) + 2.0 * deviation
-                           for attrs in edge_items)
+                # Reusing a street is not prohibited. The increasing penalty
+                # discourages repeated traversals without making later legs impossible.
+                reuse_penalty = edge_uses.get(pair, 0) * 18.0
+                return min(
+                    float(attrs.get("length", 1.0)) + 2.0 * deviation + reuse_penalty
+                    for attrs in edge_items
+                )
 
-            # Previously used road segments are excluded, but junction nodes
-            # remain available. Try a different contour traversal order if this
-            # greedy construction blocks a later leg.
-            H = nx.subgraph_view(
-                G,
-                filter_edge=lambda u, v, k, used=used_edges:
-                    (min(u, v), max(u, v)) not in used,
-            )
             try:
                 part = nx.shortest_path(
-                    H, start_node, end_node, weight=segment_weight, method="dijkstra"
+                    G, start_node, end_node, weight=segment_weight, method="dijkstra"
                 )
             except (nx.NetworkXNoPath, nx.NodeNotFound) as exc:
                 return None, None, {
-                    "status": "no_unused_edge_path",
+                    "status": "no_path",
                     "failed_leg": leg_index,
-                    "used_edges": len(used_edges),
+                    "used_edges": len(edge_uses),
                     "exception": f"{type(exc).__name__}: {str(exc)[:180]}",
                 }
 
             for u, v in zip(part[:-1], part[1:]):
-                edge = (min(u, v), max(u, v))
-                if edge in used_edges:
-                    return None, None, {"status": "internal_edge_reuse", "failed_leg": leg_index}
-                used_edges.add(edge)
-            total_length += route_length(G, part)
+                pair = (min(u, v), max(u, v))
+                edge_uses[pair] = edge_uses.get(pair, 0) + 1
             full.extend(part if not full else part[1:])
 
         if len(full) < 6 or full[0] != full[-1]:
             return None, None, {"status": "not_closed"}
-        return full, used_edges, {"status": "ok", "total_length_m": total_length}
+        total_length = route_length(G, full)
+        traversals = sum(edge_uses.values())
+        repeated_traversals = traversals - len(edge_uses)
+        deviation = route_shape_deviation(G, full, target_xy, center_lat, center_lon)
+        # Shape fidelity dominates within the 32 traversal orders; repeats are
+        # a soft penalty and route length is only a tie-breaker here.
+        repeat_ratio = repeated_traversals / max(1, traversals)
+        order_score = (
+            deviation["mean_m"] + 0.30 * deviation["p90_m"]
+            + scale_m * 0.08 * repeat_ratio
+            + 0.0005 * total_length
+        )
+        return full, edge_uses, {
+            "status": "ok", "total_length_m": total_length,
+            "repeated_edge_traversals": repeated_traversals,
+            "repeat_ratio": repeat_ratio,
+            "shape_deviation_mean_m": deviation["mean_m"],
+            "shape_deviation_p90_m": deviation["p90_m"],
+            "order_score": order_score,
+        }
 
-    # Try all 16 cyclic starting points in both directions (32 orders).
     successful = []
     failures_by_status: dict[str, int] = {}
-    best_failure: dict[str, Any] = {"status": "no_order_succeeded", "used_edges": -1}
     attempts = 0
     waypoint_count = len(snapped)
     for direction in (1, -1):
@@ -728,37 +735,29 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
             order = [(offset + direction * i) % waypoint_count
                      for i in range(waypoint_count)]
             attempts += 1
-            candidate, candidate_edges, result = build_order(order)
+            candidate, edge_uses, result = build_order(order)
             if candidate is not None:
-                successful.append((
-                    len(candidate_edges),
-                    result["total_length_m"],
-                    candidate,
-                    candidate_edges,
-                ))
+                successful.append((result["order_score"], candidate, edge_uses, result))
             else:
                 reason = result.get("status", "unknown")
                 failures_by_status[reason] = failures_by_status.get(reason, 0) + 1
-                if result.get("used_edges", 0) > best_failure.get("used_edges", -1):
-                    best_failure = result
 
     diag["ordering_attempts"] = attempts
     diag["ordering_failures"] = failures_by_status
     if not successful:
-        diag.update(best_failure)
-        diag["status"] = best_failure.get("status", "no_order_succeeded")
+        diag["status"] = "no_order_succeeded"
         return None, diag
 
-    successful.sort(key=lambda item: (item[0], item[1]))
-    _, _, full, used_edges = successful[0]
+    successful.sort(key=lambda item: item[0])
+    _, full, edge_uses, result = successful[0]
     diag["successful_orderings"] = len(successful)
-    diag["used_road_edges"] = len(used_edges)
-
-    deviation = route_shape_deviation(G, full, target_xy, center_lat, center_lon)
-    diag["shape_deviation_mean_m"] = round(deviation["mean_m"], 1)
-    diag["shape_deviation_p90_m"] = round(deviation["p90_m"], 1)
+    diag["used_road_edges"] = len(edge_uses)
+    diag["road_edge_traversals"] = sum(edge_uses.values())
+    diag["repeated_edge_traversals"] = result["repeated_edge_traversals"]
+    diag["repeat_ratio"] = round(float(result["repeat_ratio"]), 3)
+    diag["shape_deviation_mean_m"] = round(float(result["shape_deviation_mean_m"]), 1)
+    diag["shape_deviation_p90_m"] = round(float(result["shape_deviation_p90_m"]), 1)
     diag["route_nodes"] = len(full)
-    diag["used_road_edges"] = len(used_edges)
     diag["status"] = "ok"
     return full, diag
 
@@ -861,14 +860,17 @@ def generate_route(
             shape_error = shape_mean / max(float(scale), 1.0)
             # Segment proximity is explicitly included, not just vertex proximity.
             segment_error = float(fit["segment_mean_m"]) / max(float(scale), 1.0)
+            repeat_ratio = float(diag.get("repeat_ratio", 0.0))
             combined_score = (
-                0.45 * distance_error
-                + 0.35 * shape_error
-                + 0.20 * segment_error
+                0.50 * shape_error
+                + 0.30 * distance_error
+                + 0.15 * segment_error
+                + 0.05 * repeat_ratio
             )
             diag["distance_error_ratio"] = round(float(distance_error), 3)
             diag["shape_error_ratio"] = round(float(shape_error), 3)
             diag["segment_error_ratio"] = round(float(segment_error), 3)
+            diag["repeat_ratio"] = round(float(repeat_ratio), 3)
             diag["combined_score"] = round(float(combined_score), 3)
             if length > 100:
                 candidates.append((combined_score, distance_error, shape_mean,

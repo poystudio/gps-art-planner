@@ -520,38 +520,70 @@ def prepare_walk_graph(G: nx.MultiDiGraph) -> nx.MultiGraph:
 
 
 def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
-                    center_lon: float, scale_m: float) -> list[int] | None:
-    # Convert normalized shape coordinates to local geographic coordinates.
+                    center_lon: float, scale_m: float) -> tuple[list[int] | None, dict[str, Any]]:
+    """Snap outline samples to the walk graph and report exactly why a scale fails."""
+    diag: dict[str, Any] = {
+        "scale_m": round(float(scale_m), 1),
+        "shape_points": int(len(shape)),
+        "snapped_points": 0,
+        "unique_nodes": 0,
+        "consecutive_unique_nodes": 0,
+        "status": "unknown",
+    }
     meters_per_deg_lat = 111_320.0
     meters_per_deg_lon = 111_320.0 * max(0.1, math.cos(math.radians(center_lat)))
     target_xy = shape * scale_m
     lons = center_lon + target_xy[:, 0] / meters_per_deg_lon
     lats = center_lat + target_xy[:, 1] / meters_per_deg_lat
+    diag["outline_bbox"] = {
+        "min_lat": round(float(np.min(lats)), 6),
+        "max_lat": round(float(np.max(lats)), 6),
+        "min_lon": round(float(np.min(lons)), 6),
+        "max_lon": round(float(np.max(lons)), 6),
+    }
     try:
         nodes = ox.distance.nearest_nodes(G, X=lons.tolist(), Y=lats.tolist())
-    except Exception:
-        return None
+        nodes = [int(node) for node in np.atleast_1d(nodes).tolist()]
+        diag["snapped_points"] = len(nodes)
+    except Exception as e:
+        diag["status"] = "snap_exception"
+        diag["exception"] = f"{type(e).__name__}: {str(e)[:300]}"
+        return None, diag
 
-    # Collapse consecutive duplicate snaps. A shape with too few distinct road
-    # nodes cannot be represented faithfully at this scale.
     ordered: list[int] = []
     for node in nodes:
-        node = int(node)
         if not ordered or node != ordered[-1]:
             ordered.append(node)
+    diag["unique_nodes"] = len(set(nodes))
+    diag["consecutive_unique_nodes"] = len(set(ordered))
     if len(set(ordered)) < 5:
-        return None
+        diag["status"] = "too_few_unique_nodes"
+        return None, diag
     if ordered[-1] != ordered[0]:
         ordered.append(ordered[0])
 
     full: list[int] = []
-    for a, b in zip(ordered[:-1], ordered[1:]):
+    for index, (a, b) in enumerate(zip(ordered[:-1], ordered[1:])):
         try:
             part = nx.shortest_path(G, a, b, weight="length", method="dijkstra")
-        except (nx.NetworkXNoPath, nx.NodeNotFound):
-            return None
+        except (nx.NetworkXNoPath, nx.NodeNotFound) as e:
+            diag["status"] = "path_not_found"
+            diag["failed_leg"] = int(index)
+            diag["exception"] = f"{type(e).__name__}: {str(e)[:200]}"
+            return None, diag
+        except Exception as e:
+            diag["status"] = "path_exception"
+            diag["failed_leg"] = int(index)
+            diag["exception"] = f"{type(e).__name__}: {str(e)[:200]}"
+            return None, diag
         full.extend(part if not full else part[1:])
-    return full if len(full) >= 5 else None
+    if len(full) < 5:
+        diag["status"] = "route_too_few_nodes"
+        diag["route_nodes"] = len(full)
+        return None, diag
+    diag["status"] = "ok"
+    diag["route_nodes"] = len(full)
+    return full, diag
 
 def route_length(G: nx.MultiGraph, nodes: list[int]) -> float:
     total = 0.0
@@ -606,25 +638,44 @@ def generate_route(
     # Try a wider range of shape scales. Use an undirected pedestrian graph so
     # a one-way tagging artifact does not prevent closing the outline.
     candidates = []
-    failures = {"no_connected_loop": 0, "too_short": 0}
+    failures: dict[str, int] = {}
+    scale_diagnostics: list[dict[str, Any]] = []
     for factor in factors:
         scale = base * factor
-        nodes = route_for_scale(G, arr, center_lat, center_lon, scale)
+        nodes, diag = route_for_scale(G, arr, center_lat, center_lon, scale)
+        scale_diagnostics.append(diag)
         if nodes:
             length = route_length(G, nodes)
+            diag["route_length_m"] = round(float(length), 1)
             if length > 100:
                 score = abs(length - target_m) / target_m
                 candidates.append((score, length, nodes, scale))
+                diag["status"] = "candidate"
             else:
                 failures["too_short"] = failures.get("too_short", 0) + 1
+                diag["status"] = "too_short"
         else:
-            failures["no_connected_loop"] = failures.get("no_connected_loop", 0) + 1
+            reason = str(diag.get("status", "unknown"))
+            failures[reason] = failures.get(reason, 0) + 1
+
     if not candidates:
+        graph_diagnostics = {
+            "center": {"lat": round(float(center_lat), 6), "lon": round(float(center_lon), 6)},
+            "target_distance_km": distance_km,
+            "query_radius_m": radius,
+            "graph_nodes": int(G.number_of_nodes()),
+            "graph_edges": int(G.number_of_edges()),
+            "graph_components_after_filter": 1,
+            "shape_points": int(len(arr)),
+            "failures": failures,
+            "scale_trials": scale_diagnostics,
+        }
+        # JSON is embedded in the HTTP error detail so the existing frontend can show it.
+        diagnostic_json = json.dumps(graph_diagnostics, ensure_ascii=False, separators=(",", ":"))
         raise HTTPException(
             422,
-            "道路データは取得できましたが、輪郭を一周する経路を作れませんでした。"
-            f"取得範囲={radius}m、試行={len(factors)}サイズ、失敗内訳={failures}。"
-            "単純なシルエット画像を選ぶか、距離を変更するか、別の中心地点を試してください。",
+            "道路データは取得できましたが、輪郭ルートを生成できませんでした。"
+            f" 診断情報: {diagnostic_json}",
         )
     candidates.sort(key=lambda x: x[0])
     score, length, nodes, chosen_scale = candidates[0]

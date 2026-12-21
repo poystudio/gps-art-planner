@@ -19,6 +19,7 @@ import gpxpy
 import gpxpy.gpx
 import networkx as nx
 import numpy as np
+from scipy.spatial import cKDTree
 import osmnx as ox
 import requests
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Body
@@ -527,39 +528,87 @@ def prepare_walk_graph(G: nx.MultiDiGraph) -> nx.MultiGraph:
 
 
 
-def _outline_xy(shape: np.ndarray, scale_m: float) -> np.ndarray:
-    return np.asarray(shape, dtype=np.float64) * float(scale_m)
+
+def _outline_xy(shape: np.ndarray, scale_m: float, rotation_rad: float = 0.0) -> np.ndarray:
+    """Scale and rotate a normalized outline in local east/north metres."""
+    points = np.asarray(shape, dtype=np.float64)
+    c, sn = math.cos(rotation_rad), math.sin(rotation_rad)
+    rotation = np.array([[c, -sn], [sn, c]], dtype=np.float64)
+    return (points @ rotation.T) * float(scale_m)
 
 
-def _distance_to_outline(x: float, y: float, outline_xy: np.ndarray) -> float:
-    delta = outline_xy - np.array([x, y], dtype=np.float64)
-    return float(np.sqrt(np.min(np.sum(delta * delta, axis=1))))
+def _point_segment_distance(px: float, py: float, ax: float, ay: float,
+                            bx: float, by: float) -> float:
+    vx, vy = bx - ax, by - ay
+    denom = vx * vx + vy * vy
+    if denom <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * vx + (py - ay) * vy) / denom))
+    return math.hypot(px - (ax + t * vx), py - (ay + t * vy))
+
+
+def _edge_midpoint_index(G: nx.MultiGraph, center_lat: float, center_lon: float):
+    """Build a spatial index of road-edge midpoints in local metre coordinates."""
+    m_per_lon = 111_320.0 * max(0.1, math.cos(math.radians(center_lat)))
+    mids, pairs = [], []
+    for u, v, key in G.edges(keys=True):
+        x = ((float(G.nodes[u]["x"]) + float(G.nodes[v]["x"])) / 2 - center_lon) * m_per_lon
+        y = ((float(G.nodes[u]["y"]) + float(G.nodes[v]["y"])) / 2 - center_lat) * 111_320.0
+        mids.append((x, y))
+        pairs.append((u, v, key))
+    if not mids:
+        raise ValueError("道路エッジがありません")
+    return cKDTree(np.asarray(mids, dtype=np.float64)), np.asarray(mids), pairs
+
+
+def _candidate_segment_fit(shape_xy: np.ndarray, edge_tree: cKDTree) -> dict[str, float]:
+    """Evaluate every adjacent outline segment midpoint against nearby road edges."""
+    closed = np.vstack([shape_xy, shape_xy[0]])
+    # Sample each contour segment at 25%, 50%, and 75%, so long diagonal
+    # segments are evaluated as segments rather than only at their midpoint.
+    samples = np.concatenate([
+        closed[:-1] * (1.0 - t) + closed[1:] * t
+        for t in (0.25, 0.50, 0.75)
+    ], axis=0)
+    distances, _ = edge_tree.query(samples, k=1)
+    return {
+        "segment_mean_m": float(np.mean(distances)),
+        "segment_p90_m": float(np.percentile(distances, 90)),
+    }
 
 
 def route_shape_deviation(G: nx.MultiGraph, nodes: list[int], outline_xy: np.ndarray,
                           center_lat: float, center_lon: float) -> dict[str, float]:
     m_per_lon = 111_320.0 * max(0.1, math.cos(math.radians(center_lat)))
     distances = []
+    closed = np.vstack([outline_xy, outline_xy[0]])
     for node in nodes:
         x = (float(G.nodes[node]["x"]) - center_lon) * m_per_lon
         y = (float(G.nodes[node]["y"]) - center_lat) * 111_320.0
-        distances.append(_distance_to_outline(x, y, outline_xy))
+        distances.append(min(
+            _point_segment_distance(x, y, *closed[i], *closed[i + 1])
+            for i in range(len(closed) - 1)
+        ))
     if not distances:
         return {"mean_m": float("inf"), "p90_m": float("inf")}
     return {"mean_m": float(np.mean(distances)), "p90_m": float(np.percentile(distances, 90))}
 
 
 def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
-                    center_lon: float, scale_m: float) -> tuple[list[int] | None, dict[str, Any]]:
-    """Snap outline samples to roads, preferring connecting roads close to the outline."""
+                    center_lon: float, scale_m: float,
+                    rotation_rad: float = 0.0) -> tuple[list[int] | None, dict[str, Any]]:
+    """Build a closed, non-repeating road path following each corresponding outline segment."""
     diag: dict[str, Any] = {
-        "scale_m": round(float(scale_m), 1), "shape_points": int(len(shape)),
-        "snapped_points": 0, "unique_nodes": 0,
-        "consecutive_unique_nodes": 0, "status": "unknown",
+        "scale_m": round(float(scale_m), 1),
+        "rotation_deg": round(math.degrees(rotation_rad), 1),
+        "shape_points": int(len(shape)),
+        "snapped_points": 0,
+        "unique_nodes": 0,
+        "status": "unknown",
     }
     m_per_lat = 111_320.0
     m_per_lon = 111_320.0 * max(0.1, math.cos(math.radians(center_lat)))
-    target_xy = _outline_xy(shape, scale_m)
+    target_xy = _outline_xy(shape, scale_m, rotation_rad)
     lons = center_lon + target_xy[:, 0] / m_per_lon
     lats = center_lat + target_xy[:, 1] / m_per_lat
     diag["outline_bbox"] = {
@@ -567,62 +616,94 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
         "min_lon": round(float(np.min(lons)), 6), "max_lon": round(float(np.max(lons)), 6),
     }
     try:
-        nodes = [int(n) for n in np.atleast_1d(
+        snapped = [int(n) for n in np.atleast_1d(
             ox.distance.nearest_nodes(G, X=lons.tolist(), Y=lats.tolist())
         ).tolist()]
-        diag["snapped_points"] = len(nodes)
+        diag["snapped_points"] = len(snapped)
     except Exception as e:
         diag["status"] = "snap_exception"
-        diag["exception"] = f"{type(e).__name__}: {str(e)[:300]}"
+        diag["exception"] = f"{type(e).__name__}: {str(e)[:250]}"
         return None, diag
 
-    ordered: list[int] = []
-    for node in nodes:
+    # Consecutive duplicates are harmless; non-consecutive duplicates would
+    # force the route to revisit a junction and create an out-and-back segment.
+    ordered = []
+    for node in snapped:
         if not ordered or node != ordered[-1]:
             ordered.append(node)
-    diag["unique_nodes"] = len(set(nodes))
-    diag["consecutive_unique_nodes"] = len(set(ordered))
-    if len(set(ordered)) < 5:
-        diag["status"] = "too_few_unique_nodes"
+    if len(ordered) > 1 and ordered[-1] == ordered[0]:
+        ordered.pop()
+    diag["unique_nodes"] = len(set(ordered))
+    if len(ordered) < 5 or len(set(ordered)) != len(ordered):
+        diag["status"] = "repeated_or_too_few_snap_nodes"
         return None, diag
-    if ordered[-1] != ordered[0]:
-        ordered.append(ordered[0])
 
-    # Edge costs combine physical length and distance from the intended outline.
-    # For MultiGraph, NetworkX supplies a {edge_key: attributes} mapping.
-    def outline_aware_weight(u: int, v: int, edge_data: dict) -> float:
-        edge_items = edge_data.values() if edge_data and all(
-            isinstance(value, dict) for value in edge_data.values()
-        ) else [edge_data]
-        mid_x = ((float(G.nodes[u]["x"]) + float(G.nodes[v]["x"])) / 2 - center_lon) * m_per_lon
-        mid_y = ((float(G.nodes[u]["y"]) + float(G.nodes[v]["y"])) / 2 - center_lat) * m_per_lat
-        deviation = _distance_to_outline(mid_x, mid_y, target_xy)
-        return min(float(attrs.get("length", 1.0)) + 1.8 * deviation for attrs in edge_items)
+    used_nodes = {ordered[0]}
+    full = [ordered[0]]
+    for index in range(len(ordered)):
+        a = ordered[index]
+        b = ordered[(index + 1) % len(ordered)]
+        seg_a = target_xy[index]
+        seg_b = target_xy[(index + 1) % len(target_xy)]
 
-    full: list[int] = []
-    for index, (a, b) in enumerate(zip(ordered[:-1], ordered[1:])):
+        def outline_segment_weight(u: int, v: int, edge_data: dict) -> float:
+            edge_items = edge_data.values() if edge_data and all(
+                isinstance(value, dict) for value in edge_data.values()
+            ) else [edge_data]
+            mx = ((float(G.nodes[u]["x"]) + float(G.nodes[v]["x"])) / 2 - center_lon) * m_per_lon
+            my = ((float(G.nodes[u]["y"]) + float(G.nodes[v]["y"])) / 2 - center_lat) * m_per_lat
+            deviation = _point_segment_distance(mx, my, *seg_a, *seg_b)
+            return min(float(attrs.get("length", 1.0)) + 2.0 * deviation for attrs in edge_items)
+
+        # Prevent revisiting any already traversed node. Only the final leg may
+        # return to the initial node, making the output a single closed stroke.
+        if index == len(ordered) - 1:
+            allowed = set(G.nodes) - (used_nodes - {a, ordered[0]})
+        else:
+            allowed = set(G.nodes) - (used_nodes - {a})
+        if b not in allowed:
+            diag["status"] = "revisited_waypoint"
+            diag["failed_leg"] = index
+            return None, diag
+        H = nx.subgraph_view(G, filter_node=lambda n, allowed=allowed: n in allowed)
         try:
-            part = nx.shortest_path(G, a, b, weight=outline_aware_weight, method="dijkstra")
+            part = nx.shortest_path(H, a, b, weight=outline_segment_weight, method="dijkstra")
         except (nx.NetworkXNoPath, nx.NodeNotFound) as e:
             diag["status"] = "path_not_found"
-            diag["failed_leg"] = int(index)
-            diag["exception"] = f"{type(e).__name__}: {str(e)[:200]}"
+            diag["failed_leg"] = index
+            diag["exception"] = f"{type(e).__name__}: {str(e)[:180]}"
             return None, diag
         except Exception as e:
             diag["status"] = "path_exception"
-            diag["failed_leg"] = int(index)
-            diag["exception"] = f"{type(e).__name__}: {str(e)[:200]}"
+            diag["failed_leg"] = index
+            diag["exception"] = f"{type(e).__name__}: {str(e)[:180]}"
             return None, diag
-        full.extend(part if not full else part[1:])
-    if len(full) < 5:
-        diag["status"] = "route_too_few_nodes"
-        diag["route_nodes"] = len(full)
+
+        # Interior nodes may not overlap the existing stroke or future target
+        # waypoints (except the final return to the first point).
+        interior = part[1:-1]
+        if any(n in used_nodes for n in interior):
+            diag["status"] = "path_revisits_node"
+            diag["failed_leg"] = index
+            return None, diag
+        if index < len(ordered) - 1 and any(n in set(ordered[index + 1:]) for n in interior):
+            diag["status"] = "path_crosses_future_waypoint"
+            diag["failed_leg"] = index
+            return None, diag
+        full.extend(part[1:])
+        used_nodes.update(part[1:-1])
+        if index < len(ordered) - 1:
+            used_nodes.add(b)
+
+    if len(full) < 6 or full[0] != full[-1] or len(set(full[:-1])) != len(full) - 1:
+        diag["status"] = "not_a_simple_closed_stroke"
         return None, diag
+
     deviation = route_shape_deviation(G, full, target_xy, center_lat, center_lon)
     diag["shape_deviation_mean_m"] = round(deviation["mean_m"], 1)
     diag["shape_deviation_p90_m"] = round(deviation["p90_m"], 1)
-    diag["status"] = "ok"
     diag["route_nodes"] = len(full)
+    diag["status"] = "ok"
     return full, diag
 
 
@@ -670,37 +751,72 @@ def generate_route(
         raise HTTPException(404, f"地域を検索できませんでした: {e}")
 
     target_m = distance_km * 1000
-    # Scale controls the full width/height of the normalized outline. The
-    # previous fixed 1.5-3km query radius could clip larger shapes, so size the
-    # OSM query from the largest candidate plus a margin.
-    base = target_m / 4.2
-    factors = (0.45, 0.6, 0.75, 0.9, 1.05, 1.2, 1.4, 1.6, 1.8, 2.0)
-    max_scale = base * max(factors)
-    radius = int(max(2000, min(8000, math.ceil(max_scale * 0.72 + 700))))
+    # The normalized outline is scaled by its perimeter, not its bounding-box
+    # width. Search 0.7x..1.3x of the requested walking distance and 32 angles.
+    closed_arr = np.vstack([arr, arr[0]])
+    normalized_perimeter = float(np.sum(np.linalg.norm(np.diff(closed_arr, axis=0), axis=1)))
+    if normalized_perimeter <= 1e-6:
+        raise HTTPException(400, "図形の輪郭長が不正です")
+    ratios = tuple(round(v, 2) for v in np.arange(0.70, 1.301, 0.10))
+    rotations = tuple(2.0 * math.pi * i / 32.0 for i in range(32))
+    base_scale = target_m / normalized_perimeter
+    max_scale = base_scale * max(ratios)
+    # Fetch only a little beyond the largest rotated artwork's bounding radius.
+    # The previous width-based margin fetched a much larger square than needed,
+    # which is especially costly for 10km+ routes on small cloud instances.
+    max_shape_radius = float(np.max(np.linalg.norm(arr, axis=1)))
+    radius = int(max(2000, min(8000, math.ceil(max_scale * max_shape_radius + 550))))
     G_directed = get_graph(center_lat, center_lon, radius)
     G = prepare_walk_graph(G_directed)
 
-    # Try a wider range of shape scales. Use an undirected pedestrian graph so
-    # a one-way tagging artifact does not prevent closing the outline.
+    # Stage 1: cheaply rank all scale/rotation candidates by distance from each
+    # contour segment midpoint to the nearest road-edge midpoint.
+    edge_tree, _, _ = _edge_midpoint_index(G, center_lat, center_lon)
+    pre_candidates = []
+    scale_diagnostics: list[dict[str, Any]] = []
+    for ratio in ratios:
+        scale = base_scale * ratio
+        for rotation in rotations:
+            outline = _outline_xy(arr, scale, rotation)
+            fit = _candidate_segment_fit(outline, edge_tree)
+            pre_score = fit["segment_mean_m"] + 0.35 * fit["segment_p90_m"]
+            pre_candidates.append((pre_score, ratio, rotation, scale, fit))
+    pre_candidates.sort(key=lambda item: item[0])
+
+    # Stage 2: run full graph routing only for the best-ranked candidates.
+    # This bounds CPU cost while retaining the full 7 x 32 grid search.
+    finalists = pre_candidates[:12]
     candidates = []
     failures: dict[str, int] = {}
-    scale_diagnostics: list[dict[str, Any]] = []
-    for factor in factors:
-        scale = base * factor
-        nodes, diag = route_for_scale(G, arr, center_lat, center_lon, scale)
+    for pre_score, ratio, rotation, scale, fit in finalists:
+        nodes, diag = route_for_scale(G, arr, center_lat, center_lon, scale, rotation)
+        diag.update({
+            "scale_ratio": ratio,
+            "pre_score_m": round(float(pre_score), 1),
+            "segment_mean_m": round(float(fit["segment_mean_m"]), 1),
+            "segment_p90_m": round(float(fit["segment_p90_m"]), 1),
+        })
         scale_diagnostics.append(diag)
         if nodes:
             length = route_length(G, nodes)
             diag["route_length_m"] = round(float(length), 1)
+            distance_error = abs(length - target_m) / target_m
+            shape_mean = float(diag.get("shape_deviation_mean_m", 1e9))
+            shape_error = shape_mean / max(float(scale), 1.0)
+            # Segment proximity is explicitly included, not just vertex proximity.
+            segment_error = float(fit["segment_mean_m"]) / max(float(scale), 1.0)
+            combined_score = (
+                0.45 * distance_error
+                + 0.35 * shape_error
+                + 0.20 * segment_error
+            )
+            diag["distance_error_ratio"] = round(float(distance_error), 3)
+            diag["shape_error_ratio"] = round(float(shape_error), 3)
+            diag["segment_error_ratio"] = round(float(segment_error), 3)
+            diag["combined_score"] = round(float(combined_score), 3)
             if length > 100:
-                score = abs(length - target_m) / target_m
-                shape_mean = float(diag.get("shape_deviation_mean_m", 1e9))
-                shape_error = shape_mean / max(float(scale), 1.0)
-                combined_score = score + 0.9 * shape_error
-                diag["distance_error_ratio"] = round(float(score), 3)
-                diag["shape_error_ratio"] = round(float(shape_error), 3)
-                diag["combined_score"] = round(float(combined_score), 3)
-                candidates.append((combined_score, score, shape_mean, length, nodes, scale))
+                candidates.append((combined_score, distance_error, shape_mean,
+                                   length, nodes, scale, rotation, fit))
                 diag["status"] = "candidate"
             else:
                 failures["too_short"] = failures.get("too_short", 0) + 1
@@ -719,6 +835,8 @@ def generate_route(
             "graph_components_after_filter": 1,
             "shape_points": int(len(arr)),
             "failures": failures,
+            "grid_candidates": len(pre_candidates),
+            "full_route_trials": len(scale_diagnostics),
             "scale_trials": scale_diagnostics,
         }
         # JSON is embedded in the HTTP error detail so the existing frontend can show it.
@@ -729,9 +847,9 @@ def generate_route(
             f" 診断情報: {diagnostic_json}",
         )
     candidates.sort(key=lambda x: x[0])
-    combined_score, score, shape_mean, length, nodes, chosen_scale = candidates[0]
+    combined_score, score, shape_mean, length, nodes, chosen_scale, chosen_rotation, chosen_fit = candidates[0]
     coords = route_coords(G, nodes)
-    outline_xy = _outline_xy(arr, chosen_scale)
+    outline_xy = _outline_xy(arr, chosen_scale, chosen_rotation)
     m_per_lat = 111_320.0
     m_per_lon = 111_320.0 * max(0.1, math.cos(math.radians(center_lat)))
     outline_coords = [
@@ -753,7 +871,10 @@ def generate_route(
         "point_count": len(coords),
         "note": note,
         "shape_scale_m": round(chosen_scale, 1),
+        "shape_rotation_deg": round(math.degrees(chosen_rotation), 1),
         "distance_error_ratio": round(score, 3),
+        "segment_fit_mean_m": round(float(chosen_fit["segment_mean_m"]), 1),
+        "segment_fit_p90_m": round(float(chosen_fit["segment_p90_m"]), 1),
         "shape_deviation_mean_m": round(shape_mean, 1),
         "outline_coordinates": outline_coords,
         "combined_score": round(combined_score, 3),

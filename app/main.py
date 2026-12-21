@@ -658,64 +658,101 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
         diag["status"] = "too_few_unique_snap_nodes"
         return None, diag
 
-    used_edges: set[tuple[int, int]] = set()
-    full: list[int] = []
-    for index in range(len(snapped)):
-        start_node = snapped[index]
-        end_node = snapped[(index + 1) % len(snapped)]
-        if start_node == end_node:
-            diag["status"] = "collapsed_waypoint_leg"
-            diag["failed_leg"] = index
-            return None, diag
 
-        seg_a = target_xy[index]
-        seg_b = target_xy[(index + 1) % len(target_xy)]
+    def build_order(order: list[int]):
+        used_edges: set[tuple[int, int]] = set()
+        full: list[int] = []
+        total_length = 0.0
 
-        def segment_weight(u: int, v: int, edge_data: dict) -> float:
-            edge_items = edge_data.values() if edge_data and all(
-                isinstance(value, dict) for value in edge_data.values()
-            ) else [edge_data]
-            mx = ((float(G.nodes[u]["x"]) + float(G.nodes[v]["x"])) / 2 - center_lon) * m_per_lon
-            my = ((float(G.nodes[u]["y"]) + float(G.nodes[v]["y"])) / 2 - center_lat) * m_per_lat
-            deviation = _point_segment_distance(mx, my, *seg_a, *seg_b)
-            return min(float(attrs.get("length", 1.0)) + 2.0 * deviation
-                       for attrs in edge_items)
+        for leg_index in range(len(order)):
+            sample_i = order[leg_index]
+            sample_j = order[(leg_index + 1) % len(order)]
+            start_node = snapped[sample_i]
+            end_node = snapped[sample_j]
+            if start_node == end_node:
+                return None, None, {"status": "collapsed_waypoint_leg", "failed_leg": leg_index}
 
-        # Exclude previously used undirected road segments entirely. Unlike a
-        # large penalty, this guarantees a chosen leg cannot reuse a prior edge.
-        H = nx.subgraph_view(
-            G,
-            filter_edge=lambda u, v, k, used=used_edges:
-                (min(u, v), max(u, v)) not in used,
-        )
-        try:
-            part = nx.shortest_path(
-                H, start_node, end_node, weight=segment_weight, method="dijkstra"
+            seg_a = target_xy[sample_i]
+            seg_b = target_xy[sample_j]
+
+            def segment_weight(u: int, v: int, edge_data: dict) -> float:
+                edge_items = edge_data.values() if edge_data and all(
+                    isinstance(value, dict) for value in edge_data.values()
+                ) else [edge_data]
+                mx = ((float(G.nodes[u]["x"]) + float(G.nodes[v]["x"])) / 2 - center_lon) * m_per_lon
+                my = ((float(G.nodes[u]["y"]) + float(G.nodes[v]["y"])) / 2 - center_lat) * m_per_lat
+                deviation = _point_segment_distance(mx, my, *seg_a, *seg_b)
+                return min(float(attrs.get("length", 1.0)) + 2.0 * deviation
+                           for attrs in edge_items)
+
+            # Previously used road segments are excluded, but junction nodes
+            # remain available. Try a different contour traversal order if this
+            # greedy construction blocks a later leg.
+            H = nx.subgraph_view(
+                G,
+                filter_edge=lambda u, v, k, used=used_edges:
+                    (min(u, v), max(u, v)) not in used,
             )
-        except (nx.NetworkXNoPath, nx.NodeNotFound) as e:
-            diag["status"] = "no_unused_edge_path"
-            diag["failed_leg"] = int(index)
-            diag["used_edges"] = len(used_edges)
-            diag["exception"] = f"{type(e).__name__}: {str(e)[:180]}"
-            return None, diag
-        except Exception as e:
-            diag["status"] = "path_exception"
-            diag["failed_leg"] = int(index)
-            diag["exception"] = f"{type(e).__name__}: {str(e)[:180]}"
-            return None, diag
+            try:
+                part = nx.shortest_path(
+                    H, start_node, end_node, weight=segment_weight, method="dijkstra"
+                )
+            except (nx.NetworkXNoPath, nx.NodeNotFound) as exc:
+                return None, None, {
+                    "status": "no_unused_edge_path",
+                    "failed_leg": leg_index,
+                    "used_edges": len(used_edges),
+                    "exception": f"{type(exc).__name__}: {str(exc)[:180]}",
+                }
 
-        for u, v in zip(part[:-1], part[1:]):
-            pair = (min(u, v), max(u, v))
-            if pair in used_edges:
-                diag["status"] = "internal_edge_reuse"
-                diag["failed_leg"] = int(index)
-                return None, diag
-            used_edges.add(pair)
-        full.extend(part if not full else part[1:])
+            for u, v in zip(part[:-1], part[1:]):
+                edge = (min(u, v), max(u, v))
+                if edge in used_edges:
+                    return None, None, {"status": "internal_edge_reuse", "failed_leg": leg_index}
+                used_edges.add(edge)
+            total_length += route_length(G, part)
+            full.extend(part if not full else part[1:])
 
-    if len(full) < 6 or full[0] != full[-1]:
-        diag["status"] = "not_closed"
+        if len(full) < 6 or full[0] != full[-1]:
+            return None, None, {"status": "not_closed"}
+        return full, used_edges, {"status": "ok", "total_length_m": total_length}
+
+    # Try all 16 cyclic starting points in both directions (32 orders).
+    successful = []
+    failures_by_status: dict[str, int] = {}
+    best_failure: dict[str, Any] = {"status": "no_order_succeeded", "used_edges": -1}
+    attempts = 0
+    waypoint_count = len(snapped)
+    for direction in (1, -1):
+        for offset in range(waypoint_count):
+            order = [(offset + direction * i) % waypoint_count
+                     for i in range(waypoint_count)]
+            attempts += 1
+            candidate, candidate_edges, result = build_order(order)
+            if candidate is not None:
+                successful.append((
+                    len(candidate_edges),
+                    result["total_length_m"],
+                    candidate,
+                    candidate_edges,
+                ))
+            else:
+                reason = result.get("status", "unknown")
+                failures_by_status[reason] = failures_by_status.get(reason, 0) + 1
+                if result.get("used_edges", 0) > best_failure.get("used_edges", -1):
+                    best_failure = result
+
+    diag["ordering_attempts"] = attempts
+    diag["ordering_failures"] = failures_by_status
+    if not successful:
+        diag.update(best_failure)
+        diag["status"] = best_failure.get("status", "no_order_succeeded")
         return None, diag
+
+    successful.sort(key=lambda item: (item[0], item[1]))
+    _, _, full, used_edges = successful[0]
+    diag["successful_orderings"] = len(successful)
+    diag["used_road_edges"] = len(used_edges)
 
     deviation = route_shape_deviation(G, full, target_xy, center_lat, center_lon)
     diag["shape_deviation_mean_m"] = round(deviation["mean_m"], 1)

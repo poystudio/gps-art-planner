@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 import time
+import threading
 from typing import Any
 from urllib.parse import urlparse, urlsplit, urlunsplit, parse_qsl, urlencode
 import base64
@@ -39,6 +40,19 @@ app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), nam
 
 # Small in-process cache. It is intentionally disposable; Render's free filesystem is ephemeral.
 _graph_cache: dict[tuple[int, int, int], tuple[float, nx.MultiDiGraph]] = {}
+# OSMnx appends /interpreter to each base URL. The default endpoint can
+# occasionally refuse connections or be overloaded, so try alternatives.
+_DEFAULT_OVERPASS_ENDPOINTS = [
+    "https://overpass.kumi.systems/api",
+    "https://overpass-api.de/api",
+    "https://overpass.nchc.org.tw/api",
+]
+OVERPASS_ENDPOINTS = [
+    value.strip().rstrip("/")
+    for value in os.getenv("OVERPASS_ENDPOINTS", ",".join(_DEFAULT_OVERPASS_ENDPOINTS)).split(",")
+    if value.strip()
+]
+_overpass_lock = threading.Lock()
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -283,22 +297,42 @@ def shape_from_url(title: str = Form(...)) -> dict[str, Any]:
 def get_graph(lat: float, lon: float, radius_m: int) -> nx.MultiDiGraph:
     key = (round(lat * 1000), round(lon * 1000), radius_m)
     cached = _graph_cache.get(key)
-    if cached and time.time() - cached[0] < 3600:
+    if cached and time.time() - cached[0] < 6 * 3600:
         return cached[1]
-    try:
-        ox.settings.use_cache = True
-        ox.settings.log_console = False
-        ox.settings.requests_timeout = 90
-        graph = ox.graph.graph_from_point((lat, lon), dist=radius_m,
-                                          dist_type="bbox", network_type="walk",
-                                          simplify=True, retain_all=False)
-    except Exception as e:
-        raise HTTPException(502, f"道路データを取得できませんでした。少し待って再試行してください: {e}")
-    _graph_cache[key] = (time.time(), graph)
-    # Keep only a few in-memory areas on a small free instance.
-    while len(_graph_cache) > 2:
-        _graph_cache.pop(next(iter(_graph_cache)))
-    return graph
+
+    ox.settings.use_cache = True
+    ox.settings.log_console = False
+    ox.settings.requests_timeout = 120
+    # OSMnx settings are process-global. Serialize endpoint switching so that
+    # simultaneous requests cannot change the endpoint mid-download.
+    failures: list[str] = []
+    with _overpass_lock:
+        for endpoint in OVERPASS_ENDPOINTS:
+            try:
+                ox.settings.overpass_url = endpoint
+                graph = ox.graph.graph_from_point(
+                    (lat, lon),
+                    dist=radius_m,
+                    dist_type="bbox",
+                    network_type="walk",
+                    simplify=True,
+                    retain_all=False,
+                )
+                _graph_cache[key] = (time.time(), graph)
+                # Keep only a few in-memory areas on a small free instance.
+                while len(_graph_cache) > 3:
+                    _graph_cache.pop(next(iter(_graph_cache)))
+                return graph
+            except Exception as e:
+                failures.append(f"{endpoint}: {type(e).__name__}: {e}")
+
+    details = " | ".join(failures[-3:])
+    raise HTTPException(
+        502,
+        "道路データサーバー（Overpass）に接続できませんでした。複数の接続先を試しましたが失敗しました。"
+        "少し時間をおいて再試行してください。仲間内で継続利用する場合は、地域データの事前キャッシュも検討してください。"
+        f" 詳細: {details}",
+    )
 
 
 def route_for_scale(G: nx.MultiDiGraph, shape: np.ndarray, center_lat: float,

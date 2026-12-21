@@ -594,10 +594,15 @@ def route_shape_deviation(G: nx.MultiGraph, nodes: list[int], outline_xy: np.nda
     return {"mean_m": float(np.mean(distances)), "p90_m": float(np.percentile(distances, 90))}
 
 
+
 def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
                     center_lon: float, scale_m: float,
                     rotation_rad: float = 0.0) -> tuple[list[int] | None, dict[str, Any]]:
-    """Build a closed, non-repeating road path following each corresponding outline segment."""
+    """Build a closed road trail without repeating road segments.
+
+    Junction nodes may be revisited (a normal property of a one-stroke trail),
+    but an already-used road segment is not allowed to be traversed again.
+    """
     diag: dict[str, Any] = {
         "scale_m": round(float(scale_m), 1),
         "rotation_deg": round(math.degrees(rotation_rad), 1),
@@ -625,8 +630,8 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
         diag["exception"] = f"{type(e).__name__}: {str(e)[:250]}"
         return None, diag
 
-    # Consecutive duplicates are harmless; non-consecutive duplicates would
-    # force the route to revisit a junction and create an out-and-back segment.
+    # Collapse only consecutive duplicate snaps. A non-consecutive repeated
+    # node can represent a legitimate street junction visited from another side.
     ordered = []
     for node in snapped:
         if not ordered or node != ordered[-1]:
@@ -634,12 +639,15 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
     if len(ordered) > 1 and ordered[-1] == ordered[0]:
         ordered.pop()
     diag["unique_nodes"] = len(set(ordered))
-    if len(ordered) < 5 or len(set(ordered)) != len(ordered):
-        diag["status"] = "repeated_or_too_few_snap_nodes"
+    diag["waypoint_count"] = len(ordered)
+    if len(ordered) < 5:
+        diag["status"] = "too_few_snap_nodes"
         return None, diag
 
-    used_nodes = {ordered[0]}
-    full = [ordered[0]]
+    used_edges: set[tuple[int, int]] = set()
+    full: list[int] = []
+    repeated_edge_count = 0
+
     for index in range(len(ordered)):
         a = ordered[index]
         b = ordered[(index + 1) % len(ordered)]
@@ -653,50 +661,43 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
             mx = ((float(G.nodes[u]["x"]) + float(G.nodes[v]["x"])) / 2 - center_lon) * m_per_lon
             my = ((float(G.nodes[u]["y"]) + float(G.nodes[v]["y"])) / 2 - center_lat) * m_per_lat
             deviation = _point_segment_distance(mx, my, *seg_a, *seg_b)
-            return min(float(attrs.get("length", 1.0)) + 2.0 * deviation for attrs in edge_items)
+            pair = (min(u, v), max(u, v))
+            reuse_penalty = 1e9 if pair in used_edges else 0.0
+            return min(
+                float(attrs.get("length", 1.0)) + 2.0 * deviation + reuse_penalty
+                for attrs in edge_items
+            )
 
-        # Prevent revisiting any already traversed node. Only the final leg may
-        # return to the initial node, making the output a single closed stroke.
-        if index == len(ordered) - 1:
-            allowed = set(G.nodes) - (used_nodes - {a, ordered[0]})
-        else:
-            allowed = set(G.nodes) - (used_nodes - {a})
-        if b not in allowed:
-            diag["status"] = "revisited_waypoint"
-            diag["failed_leg"] = index
-            return None, diag
-        H = nx.subgraph_view(G, filter_node=lambda n, allowed=allowed: n in allowed)
         try:
-            part = nx.shortest_path(H, a, b, weight=outline_segment_weight, method="dijkstra")
+            # Do not remove visited nodes from the graph: doing so fragments the
+            # road network and was the direct cause of v9's NetworkXNoPath errors.
+            # Instead, penalize reuse of road segments, while allowing junctions
+            # to be crossed or revisited without drawing the same street twice.
+            part = nx.shortest_path(G, a, b, weight=outline_segment_weight, method="dijkstra")
         except (nx.NetworkXNoPath, nx.NodeNotFound) as e:
             diag["status"] = "path_not_found"
-            diag["failed_leg"] = index
+            diag["failed_leg"] = int(index)
             diag["exception"] = f"{type(e).__name__}: {str(e)[:180]}"
             return None, diag
         except Exception as e:
             diag["status"] = "path_exception"
-            diag["failed_leg"] = index
+            diag["failed_leg"] = int(index)
             diag["exception"] = f"{type(e).__name__}: {str(e)[:180]}"
             return None, diag
 
-        # Interior nodes may not overlap the existing stroke or future target
-        # waypoints (except the final return to the first point).
-        interior = part[1:-1]
-        if any(n in used_nodes for n in interior):
-            diag["status"] = "path_revisits_node"
-            diag["failed_leg"] = index
-            return None, diag
-        if index < len(ordered) - 1 and any(n in set(ordered[index + 1:]) for n in interior):
-            diag["status"] = "path_crosses_future_waypoint"
-            diag["failed_leg"] = index
-            return None, diag
-        full.extend(part[1:])
-        used_nodes.update(part[1:-1])
-        if index < len(ordered) - 1:
-            used_nodes.add(b)
+        for u, v in zip(part[:-1], part[1:]):
+            pair = (min(u, v), max(u, v))
+            if pair in used_edges:
+                repeated_edge_count += 1
+            used_edges.add(pair)
+        full.extend(part if not full else part[1:])
 
-    if len(full) < 6 or full[0] != full[-1] or len(set(full[:-1])) != len(full) - 1:
-        diag["status"] = "not_a_simple_closed_stroke"
+    diag["repeated_edge_count"] = repeated_edge_count
+    if len(full) < 6 or full[0] != full[-1]:
+        diag["status"] = "not_closed"
+        return None, diag
+    if repeated_edge_count:
+        diag["status"] = "repeated_road_segment"
         return None, diag
 
     deviation = route_shape_deviation(G, full, target_xy, center_lat, center_lon)

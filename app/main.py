@@ -374,11 +374,31 @@ def get_graph(lat: float, lon: float, radius_m: int) -> nx.MultiDiGraph:
     )
 
 
-def route_for_scale(G: nx.MultiDiGraph, shape: np.ndarray, center_lat: float,
+def prepare_walk_graph(G: nx.MultiDiGraph) -> nx.MultiGraph:
+    """Make pedestrian routing tolerant of one-way artifacts in OSM data.
+
+    OSMnx stores street networks as directed graphs. Most pedestrian paths are
+    usable in both directions, but incomplete/incorrect oneway tagging can make
+    an otherwise walkable loop appear disconnected. Route on an undirected copy
+    and retain its largest connected component.
+    """
+    U = G.to_undirected(reciprocal=False)
+    if U.number_of_nodes() == 0:
+        raise HTTPException(422, "徒歩道路ネットワークが空です")
+    components = list(nx.connected_components(U))
+    if not components:
+        raise HTTPException(422, "徒歩道路ネットワークに接続された道路がありません")
+    largest = max(components, key=len)
+    if len(largest) < 5:
+        raise HTTPException(422, "この地域の徒歩道路ネットワークが小さすぎます")
+    return U.subgraph(largest).copy()
+
+
+def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
                     center_lon: float, scale_m: float) -> list[int] | None:
-    # Local equirectangular conversion is adequate for a few-km urban route.
+    # Convert normalized shape coordinates to local geographic coordinates.
     meters_per_deg_lat = 111_320.0
-    meters_per_deg_lon = 111_320.0 * math.cos(math.radians(center_lat))
+    meters_per_deg_lon = 111_320.0 * max(0.1, math.cos(math.radians(center_lat)))
     target_xy = shape * scale_m
     lons = center_lon + target_xy[:, 0] / meters_per_deg_lon
     lats = center_lat + target_xy[:, 1] / meters_per_deg_lat
@@ -386,26 +406,29 @@ def route_for_scale(G: nx.MultiDiGraph, shape: np.ndarray, center_lat: float,
         nodes = ox.distance.nearest_nodes(G, X=lons.tolist(), Y=lats.tolist())
     except Exception:
         return None
-    # Collapse consecutive duplicate snaps; retain closed-loop intent.
-    ordered = []
+
+    # Collapse consecutive duplicate snaps. A shape with too few distinct road
+    # nodes cannot be represented faithfully at this scale.
+    ordered: list[int] = []
     for node in nodes:
+        node = int(node)
         if not ordered or node != ordered[-1]:
             ordered.append(node)
-    if len(ordered) < 5:
+    if len(set(ordered)) < 5:
         return None
     if ordered[-1] != ordered[0]:
         ordered.append(ordered[0])
+
     full: list[int] = []
     for a, b in zip(ordered[:-1], ordered[1:]):
         try:
-            part = nx.shortest_path(G, a, b, weight="length")
+            part = nx.shortest_path(G, a, b, weight="length", method="dijkstra")
         except (nx.NetworkXNoPath, nx.NodeNotFound):
             return None
         full.extend(part if not full else part[1:])
     return full if len(full) >= 5 else None
 
-
-def route_length(G: nx.MultiDiGraph, nodes: list[int]) -> float:
+def route_length(G: nx.MultiGraph, nodes: list[int]) -> float:
     total = 0.0
     for u, v in zip(nodes[:-1], nodes[1:]):
         edges = G.get_edge_data(u, v) or {}
@@ -414,7 +437,7 @@ def route_length(G: nx.MultiDiGraph, nodes: list[int]) -> float:
     return total
 
 
-def route_coords(G: nx.MultiDiGraph, nodes: list[int]) -> list[tuple[float, float]]:
+def route_coords(G: nx.MultiGraph, nodes: list[int]) -> list[tuple[float, float]]:
     return [(float(G.nodes[n]["y"]), float(G.nodes[n]["x"])) for n in nodes]
 
 
@@ -445,25 +468,39 @@ def generate_route(
         raise HTTPException(404, f"地域を検索できませんでした: {e}")
 
     target_m = distance_km * 1000
-    # Download a walkable network around the center. Limit radius to keep the MVP light.
-    radius = int(max(1500, min(3000, target_m * 0.25)))
-    G = get_graph(center_lat, center_lon, radius)
-
-    # Try several scales and select the route closest to target distance.
-    # Shape is normalized to unit maximum extent; scale is its maximum half-width in metres.
-    candidates = []
+    # Scale controls the full width/height of the normalized outline. The
+    # previous fixed 1.5-3km query radius could clip larger shapes, so size the
+    # OSM query from the largest candidate plus a margin.
     base = target_m / 4.2
-    for factor in (0.55, 0.7, 0.85, 1.0, 1.15, 1.3, 1.5, 1.7):
+    factors = (0.45, 0.6, 0.75, 0.9, 1.05, 1.2, 1.4, 1.6, 1.8, 2.0)
+    max_scale = base * max(factors)
+    radius = int(max(2000, min(8000, math.ceil(max_scale * 0.72 + 700))))
+    G_directed = get_graph(center_lat, center_lon, radius)
+    G = prepare_walk_graph(G_directed)
+
+    # Try a wider range of shape scales. Use an undirected pedestrian graph so
+    # a one-way tagging artifact does not prevent closing the outline.
+    candidates = []
+    failures = {"too_few_snapped_nodes": 0, "disconnected_path": 0}
+    for factor in factors:
         scale = base * factor
         nodes = route_for_scale(G, arr, center_lat, center_lon, scale)
         if nodes:
             length = route_length(G, nodes)
             if length > 100:
-                # Penalize distance error and very long routes relative to the target.
                 score = abs(length - target_m) / target_m
                 candidates.append((score, length, nodes, scale))
+            else:
+                failures["too_short"] = failures.get("too_short", 0) + 1
+        else:
+            failures["no_connected_loop"] += 1
     if not candidates:
-        raise HTTPException(422, "この地域ではルートを生成できませんでした。別の地域や距離を試してください")
+        raise HTTPException(
+            422,
+            "道路データは取得できましたが、輪郭を一周する経路を作れませんでした。"
+            f"取得範囲={radius}m、試行={len(factors)}サイズ、失敗内訳={failures}。"
+            "単純なシルエット画像を選ぶか、距離を変更するか、別の中心地点を試してください。",
+        )
     candidates.sort(key=lambda x: x[0])
     score, length, nodes, chosen_scale = candidates[0]
     coords = route_coords(G, nodes)

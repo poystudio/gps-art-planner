@@ -71,3 +71,13 @@ git push -u origin main
 ### Wikimedia Commons API
 
 RenderのEnvironmentに `WIKIMEDIA_CONTACT` を設定してください。値は連絡可能なメールアドレス、またはプロジェクトの公開URLにします。画像取得時はCommons APIからサムネイルURLを再取得し、トラッキング用 `utm_*` パラメータを除去して取得します。
+
+
+## Route generation improvements (fix3)
+
+- Pedestrian routing now uses an undirected copy of the OSM walk graph to tolerate one-way tagging artifacts.
+- Only the largest connected component is used for route planning.
+- The Overpass query radius is calculated from the largest attempted shape scale (2–8 km bounds) rather than a fixed 1.5–3 km radius.
+- More shape scales are tested, and failed generation returns diagnostic counts and query radius.
+
+Note: undirected routing is a planning approximation. Verify pedestrian access, private paths, gates, and local restrictions before walking.

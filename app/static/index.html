@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GPS Art Planner</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <style>
+    :root { color-scheme: light; --ink:#18212f; --muted:#64748b; --line:#dbe2ea; --blue:#2563eb; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; color:var(--ink); background:#f5f7fb; }
+    header { background:#14243a; color:white; padding:22px max(20px,calc((100vw - 1100px)/2)); }
+    header h1 { margin:0 0 5px; font-size:25px; } header p { margin:0; color:#cbd5e1; font-size:14px; }
+    main { max-width:1100px; margin:22px auto; padding:0 16px 40px; display:grid; grid-template-columns:370px 1fr; gap:18px; }
+    .panel { background:white; border:1px solid var(--line); border-radius:14px; padding:18px; box-shadow:0 2px 10px #0f172a08; }
+    h2 { font-size:17px; margin:0 0 14px; } h3 { font-size:14px; margin:16px 0 8px; }
+    label { display:block; font-size:13px; font-weight:650; margin:12px 0 6px; }
+    input[type=text],input[type=number] { width:100%; border:1px solid #cbd5e1; border-radius:8px; padding:10px 11px; font:inherit; }
+    input[type=file] { width:100%; font-size:13px; }
+    button { border:0; background:var(--blue); color:white; border-radius:8px; padding:10px 13px; font-weight:650; cursor:pointer; }
+    button:disabled { opacity:.5; cursor:wait; } button.secondary { background:#e8eef8; color:#1e3a5f; }
+    .row { display:flex; gap:8px; align-items:center; } .row > * { flex:1; }
+    .hint { color:var(--muted); font-size:12px; line-height:1.55; }
+    #results { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px; margin-top:10px; }
+    .candidate { border:1px solid var(--line); border-radius:9px; padding:7px; cursor:pointer; min-width:0; }
+    .candidate.selected { border:2px solid var(--blue); padding:6px; background:#eff6ff; }
+    .candidate img { width:100%; height:105px; object-fit:contain; background:#f8fafc; }
+    .candidate .name { font-size:11px; overflow-wrap:anywhere; margin:4px 0; max-height:32px; overflow:hidden; }
+    .candidate .lic { font-size:10px; color:var(--muted); }
+    #shapePreview { width:100%; max-height:190px; object-fit:contain; background:#f8fafc; border:1px solid var(--line); border-radius:8px; display:none; }
+    #map { height:540px; border-radius:10px; border:1px solid var(--line); }
+    #status { white-space:pre-wrap; font-size:13px; color:#334155; margin:12px 0; min-height:20px; }
+    #resultMeta { display:none; gap:15px; margin:12px 0; flex-wrap:wrap; } .metric { font-size:12px; color:var(--muted); } .metric strong { display:block; font-size:19px; color:var(--ink); }
+    .warning { background:#fff7ed; border:1px solid #fed7aa; padding:10px; border-radius:8px; font-size:12px; color:#9a3412; line-height:1.55; margin-top:12px; }
+    footer { max-width:1100px; padding:0 16px 28px; margin:auto; color:var(--muted); font-size:11px; }
+    a { color:#1d4ed8; }
+    @media(max-width:850px){ main{grid-template-columns:1fr;} #map{height:430px;} }
+  </style>
+</head>
+<body>
+<header><h1>GPS Art Planner</h1><p>描きたい形を、歩ける道のGPSアートに。</p></header>
+<main>
+  <section class="panel">
+    <h2>1. 図形を選ぶ</h2>
+    <label for="keyword">言葉から画像を検索</label>
+    <div class="row"><input id="keyword" type="text" placeholder="例：猫、ハート、富士山" /><button id="searchBtn">画像検索</button></div>
+    <p class="hint">Wikimedia Commonsから候補を検索します。黒いシルエット・白背景の画像が適しています。</p>
+    <div id="results"></div>
+    <h3>または画像をアップロード</h3>
+    <input id="fileInput" type="file" accept="image/png,image/jpeg" />
+    <p class="hint">PNG/JPEG、8MB以下。まずは「明るい背景に濃い色のシルエット」を推奨します。</p>
+    <h3>抽出した輪郭</h3>
+    <img id="shapePreview" alt="輪郭プレビュー" />
+    <div id="shapeInfo" class="hint">画像を選択すると輪郭を抽出します。</div>
+    <hr style="border:0;border-top:1px solid var(--line);margin:18px 0" />
+    <h2>2. 歩く条件</h2>
+    <label for="center">地域・中心地点</label>
+    <input id="center" type="text" value="鎌倉駅, 神奈川県" />
+    <label for="distance">目標距離（km）</label>
+    <input id="distance" type="number" min="2" max="25" step="0.5" value="10" />
+    <p class="hint">MVPでは2～25km。ルート距離は道路網の形状によって目標値と異なる場合があります。</p>
+    <button id="generateBtn" style="width:100%;margin-top:12px" disabled>ルートを生成</button>
+    <div id="status" role="status"></div>
+    <div id="resultMeta">
+      <div class="metric">生成距離<strong id="actualDistance">-</strong></div>
+      <div class="metric">目標距離<strong id="targetDistance">-</strong></div>
+      <div class="metric">経由点<strong id="pointCount">-</strong></div>
+    </div>
+    <button id="downloadBtn" class="secondary" style="width:100%;display:none">GPXをダウンロード</button>
+    <div class="warning">注意：生成ルートは自動計算による候補です。私有地・通行止め・歩行者通行不可の道路が含まれる可能性があります。必ず地図・現地の標識を確認してから歩いてください。</div>
+  </section>
+  <section class="panel">
+    <h2>3. 地図で確認</h2>
+    <div id="map"></div>
+    <p class="hint" style="margin-top:10px">地図データ © OpenStreetMap contributors。青線が生成されたルートです。</p>
+  </section>
+</main>
+<footer>
+  画像検索：Wikimedia Commons（画像ごとに作者・ライセンスを確認してください）。道路データ：© OpenStreetMap contributors。試験用サービスです。
+</footer>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+<script>
+  const map = L.map('map').setView([35.319, 139.550], 13);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+  }).addTo(map);
+  let selectedImage = null, shapePoints = null, routeLayer = null, routeCoordinates = null;
+  const $ = id => document.getElementById(id);
+  function setStatus(msg){ $('status').textContent = msg; }
+  function updateGenerate(){ $('generateBtn').disabled = !shapePoints; }
+  function showShape(data){
+    shapePoints = data.points;
+    $('shapePreview').src = 'data:image/png;base64,' + data.preview;
+    $('shapePreview').style.display = 'block';
+    $('shapeInfo').textContent = `輪郭を抽出しました（${shapePoints.length}点）。最大の外側輪郭を使用します。`;
+    updateGenerate(); setStatus('図形を準備できました。地域と距離を指定してください。');
+    $('resultMeta').style.display = 'none'; $('downloadBtn').style.display = 'none';
+  }
+  async function parseError(r){ let msg = `HTTP ${r.status}`; try { const d=await r.json(); msg=d.detail||msg; } catch{} return msg; }
+  $('searchBtn').onclick = async () => {
+    const q = $('keyword').value.trim(); if(!q) return setStatus('検索語を入力してください。');
+    $('searchBtn').disabled=true; $('results').innerHTML=''; setStatus('画像を検索しています…');
+    try {
+      const r=await fetch('/api/search-images?q='+encodeURIComponent(q)); if(!r.ok) throw new Error(await parseError(r));
+      const data=await r.json();
+      if(!data.results.length){ setStatus('画像が見つかりませんでした。別の言葉で検索してください。'); return; }
+      data.results.forEach((item)=>{
+        const card=document.createElement('div'); card.className='candidate';
+        const img=document.createElement('img'); img.src=item.thumbnail; img.alt=item.title;
+        const name=document.createElement('div'); name.className='name'; name.textContent=item.title;
+        const lic=document.createElement('div'); lic.className='lic'; lic.textContent=`${item.license}${item.artist?' / '+item.artist.replace(/<[^>]*>/g,'').slice(0,60):''}`;
+        card.append(img,name,lic); card.onclick=()=>selectCandidate(item,card); $('results').append(card);
+      });
+      setStatus(`${data.results.length}件の候補が見つかりました。画像を選択してください。`);
+    } catch(e){setStatus('検索エラー：'+e.message)} finally{$('searchBtn').disabled=false;}
+  };
+  async function selectCandidate(item, card){
+    document.querySelectorAll('.candidate').forEach(x=>x.classList.remove('selected')); card.classList.add('selected');
+    setStatus('画像から輪郭を抽出しています…'); selectedImage=item;
+    const fd=new FormData(); fd.append('url',item.url);
+    try { const r=await fetch('/api/shape/from-url',{method:'POST',body:fd}); if(!r.ok) throw new Error(await parseError(r)); showShape(await r.json()); }
+    catch(e){setStatus('画像処理エラー：'+e.message)}
+  }
+  $('fileInput').onchange = async e => {
+    const file=e.target.files[0]; if(!file) return;
+    const fd=new FormData(); fd.append('file',file);
+    setStatus('アップロード画像から輪郭を抽出しています…');
+    try { const r=await fetch('/api/shape/upload',{method:'POST',body:fd}); if(!r.ok) throw new Error(await parseError(r)); showShape(await r.json()); }
+    catch(err){setStatus('画像処理エラー：'+err.message)}
+  };
+  $('generateBtn').onclick = async () => {
+    if(!shapePoints) return;
+    $('generateBtn').disabled=true; $('downloadBtn').style.display='none'; $('resultMeta').style.display='none';
+    setStatus('地域を検索し、徒歩道路ネットワークを取得してルートを計算しています。初回は数分かかる場合があります…');
+    const fd=new FormData(); fd.append('center',$('center').value); fd.append('distance_km',$('distance').value); fd.append('shape_data',JSON.stringify(shapePoints));
+    try {
+      const r=await fetch('/api/generate',{method:'POST',body:fd}); if(!r.ok) throw new Error(await parseError(r));
+      const data=await r.json(); routeCoordinates=data.coordinates;
+      if(routeLayer) map.removeLayer(routeLayer);
+      routeLayer=L.polyline(data.coordinates,{color:'#2563eb',weight:5,opacity:.9}).addTo(map);
+      map.fitBounds(routeLayer.getBounds(),{padding:[25,25]});
+      $('actualDistance').textContent=data.distance_km+' km'; $('targetDistance').textContent=data.target_km+' km'; $('pointCount').textContent=data.point_count;
+      $('resultMeta').style.display='flex'; $('downloadBtn').style.display='block';
+      setStatus(data.note);
+    } catch(e){setStatus('ルート生成エラー：'+e.message)} finally{updateGenerate();}
+  };
+  $('downloadBtn').onclick=async()=>{ if(!routeCoordinates)return; $('downloadBtn').disabled=true; try { const r=await fetch('/api/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({coordinates:routeCoordinates})}); if(!r.ok) throw new Error(await parseError(r)); const blob=await r.blob(); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download='gps-art-route.gpx'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url); } catch(e){setStatus('GPX出力エラー：'+e.message)} finally{$('downloadBtn').disabled=false;} };
+</script>
+</body>
+</html>

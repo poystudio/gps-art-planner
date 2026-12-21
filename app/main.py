@@ -1,0 +1,338 @@
+from __future__ import annotations
+
+import io
+import math
+import os
+import re
+import tempfile
+import time
+from typing import Any
+from urllib.parse import urlparse
+import base64
+
+import cv2
+import gpxpy
+import gpxpy.gpx
+import networkx as nx
+import numpy as np
+import osmnx as ox
+import requests
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Body
+from fastapi.responses import HTMLResponse, Response
+from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageOps
+
+APP_DIR = os.path.dirname(__file__)
+MAX_IMAGE_BYTES = 8 * 1024 * 1024
+USER_AGENT = "GPSArtPlanner/0.1 (hobby project; contact: add-your-email@example.com)"
+
+app = FastAPI(title="GPS Art Planner", version="0.1.0")
+app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), name="static")
+
+# Small in-process cache. It is intentionally disposable; Render's free filesystem is ephemeral.
+_graph_cache: dict[tuple[int, int, int], tuple[float, nx.MultiDiGraph]] = {}
+
+
+@app.get("/", response_class=HTMLResponse)
+def index() -> str:
+    with open(os.path.join(APP_DIR, "static", "index.html"), encoding="utf-8") as f:
+        return f.read()
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+def commons_api(params: dict[str, Any]) -> dict[str, Any]:
+    params.update({"action": "query", "format": "json", "origin": "*"})
+    try:
+        r = requests.get("https://commons.wikimedia.org/w/api.php", params=params,
+                         headers={"User-Agent": USER_AGENT}, timeout=20)
+        r.raise_for_status()
+        return r.json()
+    except requests.RequestException as e:
+        raise HTTPException(502, f"画像検索サービスに接続できません: {e}")
+
+
+@app.get("/api/search-images")
+def search_images(q: str = "", limit: int = 12) -> dict[str, Any]:
+    q = q.strip()[:100]
+    if not q:
+        raise HTTPException(400, "検索語を入力してください")
+    limit = max(1, min(limit, 20))
+    # Prefer simple illustration/silhouette files, but leave final choice to the user.
+    search_term = f'{q} (silhouette OR illustration OR icon OR vector)'
+    data = commons_api({
+        "generator": "search", "gsrsearch": f'filetype:bitmap {search_term}',
+        "gsrnamespace": 6, "gsrlimit": limit,
+        "prop": "imageinfo", "iiprop": "url|extmetadata", "iiurlwidth": 480,
+    })
+    pages = (data.get("query") or {}).get("pages") or {}
+    results = []
+    for page in pages.values():
+        info = (page.get("imageinfo") or [{}])[0]
+        meta = info.get("extmetadata") or {}
+        def meta_value(k: str) -> str:
+            return str((meta.get(k) or {}).get("value", ""))[:500]
+        thumb = info.get("thumburl") or info.get("url")
+        original = info.get("url")
+        if not thumb or not original:
+            continue
+        results.append({
+            "title": page.get("title", ""),
+            "thumbnail": thumb,
+            "url": original,
+            "page": info.get("descriptionurl", ""),
+            "license": meta_value("LicenseShortName") or "ライセンス情報なし",
+            "artist": meta_value("Artist"),
+            "credit": meta_value("Credit"),
+        })
+    return {"results": results, "query": q, "source": "Wikimedia Commons"}
+
+
+def decode_image(data: bytes) -> np.ndarray:
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(413, "画像は8MB以下にしてください")
+    try:
+        image = Image.open(io.BytesIO(data))
+        image = ImageOps.exif_transpose(image).convert("RGBA")
+        background = Image.new("RGBA", image.size, (255, 255, 255, 255))
+        image = Image.alpha_composite(background, image).convert("RGB")
+        image.thumbnail((1200, 1200))
+        arr = np.array(image)
+        return cv2.cvtColor(arr, cv2.COLOR_RGB2BGR)
+    except Exception:
+        raise HTTPException(400, "画像を読み込めません。PNG/JPEGを使用してください")
+
+
+def extract_contour(image: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Extract the largest external dark-object contour from a light background."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    # Otsu works well for black silhouette on white/light background.
+    blur = cv2.GaussianBlur(gray, (5, 5), 0)
+    _, mask = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    # Remove tiny speckles while keeping the main subject.
+    kernel = np.ones((3, 3), np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not contours:
+        raise HTTPException(422, "輪郭を抽出できません。背景が明るく、対象が濃い画像を選んでください")
+    contour = max(contours, key=cv2.contourArea)
+    area = cv2.contourArea(contour)
+    h, w = gray.shape
+    if area < (w * h * 0.001):
+        raise HTTPException(422, "対象が小さすぎます。対象が大きく写った画像を選んでください")
+    # Smooth and reduce the contour to a manageable number of points.
+    perimeter = cv2.arcLength(contour, True)
+    approx = cv2.approxPolyDP(contour, max(1.0, 0.0025 * perimeter), True).reshape(-1, 2)
+    if len(approx) < 8:
+        approx = contour.reshape(-1, 2)
+    # Sample uniformly by distance along the closed outline.
+    pts = approx.astype(np.float32)
+    pts = np.vstack([pts, pts[0]])
+    seg = np.linalg.norm(np.diff(pts, axis=0), axis=1)
+    cumulative = np.concatenate([[0.0], np.cumsum(seg)])
+    total = cumulative[-1]
+    n = int(np.clip(total / max(2.0, perimeter / 70), 24, 90))
+    targets = np.linspace(0, total, n, endpoint=False)
+    sampled = []
+    for t in targets:
+        idx = min(np.searchsorted(cumulative, t, side="right") - 1, len(seg) - 1)
+        frac = (t - cumulative[idx]) / max(seg[idx], 1e-6)
+        sampled.append(pts[idx] + frac * (pts[idx + 1] - pts[idx]))
+    points = np.array(sampled, dtype=np.float32)
+    # Normalize around center, keeping aspect ratio. y is inverted to north-positive later.
+    points[:, 0] -= (w - 1) / 2
+    points[:, 1] = (h - 1) / 2 - points[:, 1]
+    max_extent = max(np.ptp(points[:, 0]), np.ptp(points[:, 1]), 1.0)
+    points /= max_extent
+    # Preview image: draw selected outer contour only.
+    preview = np.full((h, w, 3), 255, dtype=np.uint8)
+    cv2.drawContours(preview, [contour], -1, (20, 20, 20), 3)
+    return points, preview
+
+
+def image_to_shape(data: bytes) -> tuple[np.ndarray, bytes]:
+    image = decode_image(data)
+    points, preview = extract_contour(image)
+    ok, encoded = cv2.imencode(".png", preview)
+    if not ok:
+        raise HTTPException(500, "プレビュー画像を生成できません")
+    return points, encoded.tobytes()
+
+
+@app.post("/api/shape/upload")
+async def shape_upload(file: UploadFile = File(...)) -> dict[str, Any]:
+    data = await file.read(MAX_IMAGE_BYTES + 1)
+    points, preview = image_to_shape(data)
+    return {"points": points.tolist(), "preview": base64.b64encode(preview).decode("ascii")}
+
+
+@app.post("/api/shape/from-url")
+def shape_from_url(url: str = Form(...)) -> dict[str, Any]:
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname not in {"upload.wikimedia.org", "commons.wikimedia.org"}:
+        raise HTTPException(400, "Wikimedia Commonsの画像URLのみ利用できます")
+    try:
+        r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=20, stream=True)
+        r.raise_for_status()
+        data = r.raw.read(MAX_IMAGE_BYTES + 1)
+    except requests.RequestException as e:
+        raise HTTPException(502, f"画像を取得できません: {e}")
+    points, preview = image_to_shape(data)
+    return {"points": points.tolist(), "preview": base64.b64encode(preview).decode("ascii")}
+
+
+def get_graph(lat: float, lon: float, radius_m: int) -> nx.MultiDiGraph:
+    key = (round(lat * 1000), round(lon * 1000), radius_m)
+    cached = _graph_cache.get(key)
+    if cached and time.time() - cached[0] < 3600:
+        return cached[1]
+    try:
+        ox.settings.use_cache = True
+        ox.settings.log_console = False
+        ox.settings.requests_timeout = 90
+        graph = ox.graph.graph_from_point((lat, lon), dist=radius_m,
+                                          dist_type="bbox", network_type="walk",
+                                          simplify=True, retain_all=False)
+    except Exception as e:
+        raise HTTPException(502, f"道路データを取得できませんでした。少し待って再試行してください: {e}")
+    _graph_cache[key] = (time.time(), graph)
+    # Keep only a few in-memory areas on a small free instance.
+    while len(_graph_cache) > 2:
+        _graph_cache.pop(next(iter(_graph_cache)))
+    return graph
+
+
+def route_for_scale(G: nx.MultiDiGraph, shape: np.ndarray, center_lat: float,
+                    center_lon: float, scale_m: float) -> list[int] | None:
+    # Local equirectangular conversion is adequate for a few-km urban route.
+    meters_per_deg_lat = 111_320.0
+    meters_per_deg_lon = 111_320.0 * math.cos(math.radians(center_lat))
+    target_xy = shape * scale_m
+    lons = center_lon + target_xy[:, 0] / meters_per_deg_lon
+    lats = center_lat + target_xy[:, 1] / meters_per_deg_lat
+    try:
+        nodes = ox.distance.nearest_nodes(G, X=lons.tolist(), Y=lats.tolist())
+    except Exception:
+        return None
+    # Collapse consecutive duplicate snaps; retain closed-loop intent.
+    ordered = []
+    for node in nodes:
+        if not ordered or node != ordered[-1]:
+            ordered.append(node)
+    if len(ordered) < 5:
+        return None
+    if ordered[-1] != ordered[0]:
+        ordered.append(ordered[0])
+    full: list[int] = []
+    for a, b in zip(ordered[:-1], ordered[1:]):
+        try:
+            part = nx.shortest_path(G, a, b, weight="length")
+        except (nx.NetworkXNoPath, nx.NodeNotFound):
+            return None
+        full.extend(part if not full else part[1:])
+    return full if len(full) >= 5 else None
+
+
+def route_length(G: nx.MultiDiGraph, nodes: list[int]) -> float:
+    total = 0.0
+    for u, v in zip(nodes[:-1], nodes[1:]):
+        edges = G.get_edge_data(u, v) or {}
+        if edges:
+            total += min(float(d.get("length", 0)) for d in edges.values())
+    return total
+
+
+def route_coords(G: nx.MultiDiGraph, nodes: list[int]) -> list[tuple[float, float]]:
+    return [(float(G.nodes[n]["y"]), float(G.nodes[n]["x"])) for n in nodes]
+
+
+@app.post("/api/generate")
+def generate_route(
+    center: str = Form(...),
+    distance_km: float = Form(...),
+    shape_data: str = Form(...),
+) -> dict[str, Any]:
+    """shape_data is compact JSON [[x,y], ...], normalized to roughly -0.5..0.5."""
+    import json
+    center = center.strip()[:160]
+    if not center:
+        raise HTTPException(400, "地域を入力してください")
+    if not 2 <= distance_km <= 25:
+        raise HTTPException(400, "距離は2～25kmで指定してください")
+    try:
+        arr = np.asarray(json.loads(shape_data), dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != 2 or not 8 <= len(arr) <= 150:
+            raise ValueError()
+        if not np.isfinite(arr).all():
+            raise ValueError()
+    except Exception:
+        raise HTTPException(400, "図形データが不正です。画像を選び直してください")
+    try:
+        center_lat, center_lon = ox.geocoder.geocode(center)
+    except Exception as e:
+        raise HTTPException(404, f"地域を検索できませんでした: {e}")
+
+    target_m = distance_km * 1000
+    # Download a walkable network around the center. Limit radius to keep the MVP light.
+    radius = int(max(1500, min(3000, target_m * 0.25)))
+    G = get_graph(center_lat, center_lon, radius)
+
+    # Try several scales and select the route closest to target distance.
+    # Shape is normalized to unit maximum extent; scale is its maximum half-width in metres.
+    candidates = []
+    base = target_m / 4.2
+    for factor in (0.55, 0.7, 0.85, 1.0, 1.15, 1.3, 1.5, 1.7):
+        scale = base * factor
+        nodes = route_for_scale(G, arr, center_lat, center_lon, scale)
+        if nodes:
+            length = route_length(G, nodes)
+            if length > 100:
+                # Penalize distance error and very long routes relative to the target.
+                score = abs(length - target_m) / target_m
+                candidates.append((score, length, nodes, scale))
+    if not candidates:
+        raise HTTPException(422, "この地域ではルートを生成できませんでした。別の地域や距離を試してください")
+    candidates.sort(key=lambda x: x[0])
+    score, length, nodes, chosen_scale = candidates[0]
+    coords = route_coords(G, nodes)
+    if score > 0.45:
+        note = "指定距離との差が大きいため、別の距離または地域を試すことをおすすめします。"
+    else:
+        note = "道路ネットワークに沿って輪郭ルートを生成しました。実際に歩く前に地図と通行条件を確認してください。"
+    # Return coordinates for map; GPX is created on demand by the download endpoint.
+    return {
+        "coordinates": coords,
+        "distance_km": round(length / 1000, 2),
+        "target_km": distance_km,
+        "point_count": len(coords),
+        "note": note,
+        "shape_scale_m": round(chosen_scale, 1),
+        "distance_error_ratio": round(score, 3),
+    }
+
+
+@app.post("/api/download")
+def download_gpx(payload: dict[str, Any] = Body(...)) -> Response:
+    coords = payload.get("coordinates")
+    if not isinstance(coords, list) or not 2 <= len(coords) <= 10000:
+        raise HTTPException(400, "座標データが不正です")
+    gpx = gpxpy.gpx.GPX()
+    gpx.name = "GPS Art Route"
+    gpx.description = "Generated GPS art route. Verify access and safety before walking."
+    track = gpxpy.gpx.GPXTrack(name="GPS Art")
+    segment = gpxpy.gpx.GPXTrackSegment()
+    try:
+        for item in coords:
+            lat, lon = float(item[0]), float(item[1])
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                raise ValueError()
+            segment.points.append(gpxpy.gpx.GPXTrackPoint(latitude=lat, longitude=lon))
+    except Exception:
+        raise HTTPException(400, "座標データが不正です")
+    track.segments.append(segment)
+    gpx.tracks.append(track)
+    return Response(content=gpx.to_xml(), media_type="application/gpx+xml",
+                    headers={"Content-Disposition": 'attachment; filename="gps-art-route.gpx"'})

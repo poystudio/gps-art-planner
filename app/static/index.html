@@ -73,7 +73,7 @@
   <section class="panel">
     <h2>3. 地図で確認</h2>
     <div id="map"></div>
-    <p class="hint" style="margin-top:10px">地図データ © OpenStreetMap contributors。青線が生成されたルートです。</p>
+    <p class="hint" style="margin-top:10px">地図データ © OpenStreetMap contributors。青線が生成ルート、赤の破線が元の図形輪郭です。</p>
   </section>
 </main>
 <footer>
@@ -85,7 +85,7 @@
   L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 19, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
   }).addTo(map);
-  let selectedImage = null, shapePoints = null, routeLayer = null, routeCoordinates = null;
+  let selectedImage = null, shapePoints = null, routeLayer = null, outlineLayer = null, routeCoordinates = null;
   const $ = id => document.getElementById(id);
   function setStatus(msg){ $('status').textContent = msg; }
   function updateGenerate(){ $('generateBtn').disabled = !shapePoints; }
@@ -135,14 +135,33 @@
     setStatus('地域を検索し、徒歩道路ネットワークを取得してルートを計算しています。初回は数分かかる場合があります…');
     const fd=new FormData(); fd.append('center',$('center').value); fd.append('distance_km',$('distance').value); fd.append('shape_data',JSON.stringify(shapePoints));
     try {
-      const r=await fetch('/api/generate',{method:'POST',body:fd}); if(!r.ok) throw new Error(await parseError(r));
-      const data=await r.json(); routeCoordinates=data.coordinates;
+      // Start server-side background calculation. Polling keeps long Overpass
+      // requests from exceeding the hosting platform's browser-facing timeout.
+      const start=await fetch('/api/generate/start',{method:'POST',body:fd});
+      if(!start.ok) throw new Error(await parseError(start));
+      const started=await start.json();
+      let job=null;
+      for(let attempt=0; attempt<240; attempt++){
+        await new Promise(resolve=>setTimeout(resolve,2000));
+        const poll=await fetch('/api/generate/status/'+encodeURIComponent(started.job_id),{cache:'no-store'});
+        if(!poll.ok) throw new Error(await parseError(poll));
+        job=await poll.json();
+        if(job.status==='completed') break;
+        if(job.status==='failed') throw new Error(job.error || `HTTP ${job.http_status || 500}`);
+        setStatus(job.status==='queued' ? '計算待ちです…' : `ルートを計算しています…（${Math.round((attempt+1)*2)}秒）`);
+      }
+      if(!job || job.status!=='completed') throw new Error('計算に時間がかかっています。しばらく待ってから再度お試しください。');
+      const data=job.result; routeCoordinates=data.coordinates;
       if(routeLayer) map.removeLayer(routeLayer);
+      if(outlineLayer) map.removeLayer(outlineLayer);
       routeLayer=L.polyline(data.coordinates,{color:'#2563eb',weight:5,opacity:.9}).addTo(map);
-      map.fitBounds(routeLayer.getBounds(),{padding:[25,25]});
+      const outlineCoords=(data.outline_coordinates || []).slice(); if(outlineCoords.length) outlineCoords.push(outlineCoords[0]);
+      outlineLayer=L.polyline(outlineCoords,{color:'#e11d48',weight:3,opacity:.9,dashArray:'7 7'}).addTo(map);
+      const combined=L.featureGroup([routeLayer,outlineLayer]);
+      map.fitBounds(combined.getBounds(),{padding:[25,25]});
       $('actualDistance').textContent=data.distance_km+' km'; $('targetDistance').textContent=data.target_km+' km'; $('pointCount').textContent=data.point_count;
       $('resultMeta').style.display='flex'; $('downloadBtn').style.display='block';
-      setStatus(data.note);
+      setStatus(`${data.note}\n輪郭からの平均ずれ：約${data.shape_deviation_mean_m ?? '-'}m。赤の破線が元の輪郭、青線が歩行ルートです。`);
     } catch(e){setStatus('ルート生成エラー：'+e.message)} finally{updateGenerate();}
   };
   $('downloadBtn').onclick=async()=>{ if(!routeCoordinates)return; $('downloadBtn').disabled=true; try { const r=await fetch('/api/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({coordinates:routeCoordinates})}); if(!r.ok) throw new Error(await parseError(r)); const blob=await r.blob(); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download='gps-art-route.gpx'; document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url); } catch(e){setStatus('GPX出力エラー：'+e.message)} finally{$('downloadBtn').disabled=false;} };

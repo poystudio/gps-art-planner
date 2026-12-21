@@ -7,6 +7,8 @@ import re
 import tempfile
 import time
 import threading
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from urllib.parse import urlparse, urlsplit, urlunsplit, parse_qsl, urlencode
 import base64
@@ -59,6 +61,11 @@ OVERPASS_ENDPOINTS = [
     if value.strip()
 ]
 _overpass_lock = threading.Lock()
+
+# Background route jobs avoid keeping a browser HTTP request open during slow Overpass queries.
+_route_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="route")
+_route_jobs: dict[str, dict[str, Any]] = {}
+_route_jobs_lock = threading.Lock()
 
 # Geocoding cache and lock. Photon is tried first because the public Nominatim
 # endpoint may rate-limit or reject requests from shared cloud hosting IPs.
@@ -519,31 +526,50 @@ def prepare_walk_graph(G: nx.MultiDiGraph) -> nx.MultiGraph:
     return U.subgraph(largest).copy()
 
 
+
+def _outline_xy(shape: np.ndarray, scale_m: float) -> np.ndarray:
+    return np.asarray(shape, dtype=np.float64) * float(scale_m)
+
+
+def _distance_to_outline(x: float, y: float, outline_xy: np.ndarray) -> float:
+    delta = outline_xy - np.array([x, y], dtype=np.float64)
+    return float(np.sqrt(np.min(np.sum(delta * delta, axis=1))))
+
+
+def route_shape_deviation(G: nx.MultiGraph, nodes: list[int], outline_xy: np.ndarray,
+                          center_lat: float, center_lon: float) -> dict[str, float]:
+    m_per_lon = 111_320.0 * max(0.1, math.cos(math.radians(center_lat)))
+    distances = []
+    for node in nodes:
+        x = (float(G.nodes[node]["x"]) - center_lon) * m_per_lon
+        y = (float(G.nodes[node]["y"]) - center_lat) * 111_320.0
+        distances.append(_distance_to_outline(x, y, outline_xy))
+    if not distances:
+        return {"mean_m": float("inf"), "p90_m": float("inf")}
+    return {"mean_m": float(np.mean(distances)), "p90_m": float(np.percentile(distances, 90))}
+
+
 def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
                     center_lon: float, scale_m: float) -> tuple[list[int] | None, dict[str, Any]]:
-    """Snap outline samples to the walk graph and report exactly why a scale fails."""
+    """Snap outline samples to roads, preferring connecting roads close to the outline."""
     diag: dict[str, Any] = {
-        "scale_m": round(float(scale_m), 1),
-        "shape_points": int(len(shape)),
-        "snapped_points": 0,
-        "unique_nodes": 0,
-        "consecutive_unique_nodes": 0,
-        "status": "unknown",
+        "scale_m": round(float(scale_m), 1), "shape_points": int(len(shape)),
+        "snapped_points": 0, "unique_nodes": 0,
+        "consecutive_unique_nodes": 0, "status": "unknown",
     }
-    meters_per_deg_lat = 111_320.0
-    meters_per_deg_lon = 111_320.0 * max(0.1, math.cos(math.radians(center_lat)))
-    target_xy = shape * scale_m
-    lons = center_lon + target_xy[:, 0] / meters_per_deg_lon
-    lats = center_lat + target_xy[:, 1] / meters_per_deg_lat
+    m_per_lat = 111_320.0
+    m_per_lon = 111_320.0 * max(0.1, math.cos(math.radians(center_lat)))
+    target_xy = _outline_xy(shape, scale_m)
+    lons = center_lon + target_xy[:, 0] / m_per_lon
+    lats = center_lat + target_xy[:, 1] / m_per_lat
     diag["outline_bbox"] = {
-        "min_lat": round(float(np.min(lats)), 6),
-        "max_lat": round(float(np.max(lats)), 6),
-        "min_lon": round(float(np.min(lons)), 6),
-        "max_lon": round(float(np.max(lons)), 6),
+        "min_lat": round(float(np.min(lats)), 6), "max_lat": round(float(np.max(lats)), 6),
+        "min_lon": round(float(np.min(lons)), 6), "max_lon": round(float(np.max(lons)), 6),
     }
     try:
-        nodes = ox.distance.nearest_nodes(G, X=lons.tolist(), Y=lats.tolist())
-        nodes = [int(node) for node in np.atleast_1d(nodes).tolist()]
+        nodes = [int(n) for n in np.atleast_1d(
+            ox.distance.nearest_nodes(G, X=lons.tolist(), Y=lats.tolist())
+        ).tolist()]
         diag["snapped_points"] = len(nodes)
     except Exception as e:
         diag["status"] = "snap_exception"
@@ -562,10 +588,21 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
     if ordered[-1] != ordered[0]:
         ordered.append(ordered[0])
 
+    # Edge costs combine physical length and distance from the intended outline.
+    # For MultiGraph, NetworkX supplies a {edge_key: attributes} mapping.
+    def outline_aware_weight(u: int, v: int, edge_data: dict) -> float:
+        edge_items = edge_data.values() if edge_data and all(
+            isinstance(value, dict) for value in edge_data.values()
+        ) else [edge_data]
+        mid_x = ((float(G.nodes[u]["x"]) + float(G.nodes[v]["x"])) / 2 - center_lon) * m_per_lon
+        mid_y = ((float(G.nodes[u]["y"]) + float(G.nodes[v]["y"])) / 2 - center_lat) * m_per_lat
+        deviation = _distance_to_outline(mid_x, mid_y, target_xy)
+        return min(float(attrs.get("length", 1.0)) + 1.8 * deviation for attrs in edge_items)
+
     full: list[int] = []
     for index, (a, b) in enumerate(zip(ordered[:-1], ordered[1:])):
         try:
-            part = nx.shortest_path(G, a, b, weight="length", method="dijkstra")
+            part = nx.shortest_path(G, a, b, weight=outline_aware_weight, method="dijkstra")
         except (nx.NetworkXNoPath, nx.NodeNotFound) as e:
             diag["status"] = "path_not_found"
             diag["failed_leg"] = int(index)
@@ -581,24 +618,14 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
         diag["status"] = "route_too_few_nodes"
         diag["route_nodes"] = len(full)
         return None, diag
+    deviation = route_shape_deviation(G, full, target_xy, center_lat, center_lon)
+    diag["shape_deviation_mean_m"] = round(deviation["mean_m"], 1)
+    diag["shape_deviation_p90_m"] = round(deviation["p90_m"], 1)
     diag["status"] = "ok"
     diag["route_nodes"] = len(full)
     return full, diag
 
-def route_length(G: nx.MultiGraph, nodes: list[int]) -> float:
-    total = 0.0
-    for u, v in zip(nodes[:-1], nodes[1:]):
-        edges = G.get_edge_data(u, v) or {}
-        if edges:
-            total += min(float(d.get("length", 0)) for d in edges.values())
-    return total
 
-
-def route_coords(G: nx.MultiGraph, nodes: list[int]) -> list[tuple[float, float]]:
-    return [(float(G.nodes[n]["y"]), float(G.nodes[n]["x"])) for n in nodes]
-
-
-@app.post("/api/generate")
 def generate_route(
     center: str = Form(...),
     distance_km: float = Form(...),
@@ -649,7 +676,13 @@ def generate_route(
             diag["route_length_m"] = round(float(length), 1)
             if length > 100:
                 score = abs(length - target_m) / target_m
-                candidates.append((score, length, nodes, scale))
+                shape_mean = float(diag.get("shape_deviation_mean_m", 1e9))
+                shape_error = shape_mean / max(float(scale), 1.0)
+                combined_score = score + 0.9 * shape_error
+                diag["distance_error_ratio"] = round(float(score), 3)
+                diag["shape_error_ratio"] = round(float(shape_error), 3)
+                diag["combined_score"] = round(float(combined_score), 3)
+                candidates.append((combined_score, score, shape_mean, length, nodes, scale))
                 diag["status"] = "candidate"
             else:
                 failures["too_short"] = failures.get("too_short", 0) + 1
@@ -678,12 +711,22 @@ def generate_route(
             f" 診断情報: {diagnostic_json}",
         )
     candidates.sort(key=lambda x: x[0])
-    score, length, nodes, chosen_scale = candidates[0]
+    combined_score, score, shape_mean, length, nodes, chosen_scale = candidates[0]
     coords = route_coords(G, nodes)
+    outline_xy = _outline_xy(arr, chosen_scale)
+    m_per_lat = 111_320.0
+    m_per_lon = 111_320.0 * max(0.1, math.cos(math.radians(center_lat)))
+    outline_coords = [
+        (float(center_lat + y / m_per_lat), float(center_lon + x / m_per_lon))
+        for x, y in outline_xy
+    ]
+    shape_error_ratio = shape_mean / max(chosen_scale, 1.0)
     if score > 0.45:
-        note = "指定距離との差が大きいため、別の距離または地域を試すことをおすすめします。"
+        note = "生成距離が目標距離から大きく離れています。"
+    elif shape_error_ratio > 0.30:
+        note = "ルートは生成できましたが、元の図形からのずれが大きめです。地図上の重ね表示を確認してください。"
     else:
-        note = "道路ネットワークに沿って輪郭ルートを生成しました。実際に歩く前に地図と通行条件を確認してください。"
+        note = "元の輪郭に近い道路を優先してルートを生成しました。実際に歩く前に通行条件を確認してください。"
     # Return coordinates for map; GPX is created on demand by the download endpoint.
     return {
         "coordinates": coords,
@@ -693,7 +736,56 @@ def generate_route(
         "note": note,
         "shape_scale_m": round(chosen_scale, 1),
         "distance_error_ratio": round(score, 3),
+        "shape_deviation_mean_m": round(shape_mean, 1),
+        "outline_coordinates": outline_coords,
+        "combined_score": round(combined_score, 3),
     }
+
+
+
+def _run_route_job(job_id: str, center: str, distance_km: float, shape_data: str) -> None:
+    with _route_jobs_lock:
+        _route_jobs[job_id] = {"status": "running", "created_at": time.time()}
+    try:
+        result = generate_route(center=center, distance_km=distance_km, shape_data=shape_data)
+        with _route_jobs_lock:
+            _route_jobs[job_id] = {"status": "completed", "result": result, "created_at": time.time()}
+    except HTTPException as exc:
+        with _route_jobs_lock:
+            _route_jobs[job_id] = {
+                "status": "failed", "http_status": exc.status_code,
+                "error": exc.detail, "created_at": time.time(),
+            }
+    except Exception as exc:
+        with _route_jobs_lock:
+            _route_jobs[job_id] = {
+                "status": "failed", "http_status": 500,
+                "error": f"{type(exc).__name__}: {str(exc)[:500]}",
+                "created_at": time.time(),
+            }
+
+
+@app.post("/api/generate/start")
+def start_generate_route(center: str = Form(...), distance_km: float = Form(...),
+                         shape_data: str = Form(...)) -> dict[str, str]:
+    job_id = uuid.uuid4().hex
+    with _route_jobs_lock:
+        cutoff = time.time() - 3600
+        for old_id in list(_route_jobs):
+            if _route_jobs[old_id].get("created_at", time.time()) < cutoff:
+                _route_jobs.pop(old_id, None)
+        _route_jobs[job_id] = {"status": "queued", "created_at": time.time()}
+    _route_executor.submit(_run_route_job, job_id, center, distance_km, shape_data)
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.get("/api/generate/status/{job_id}")
+def get_generate_status(job_id: str) -> dict[str, Any]:
+    with _route_jobs_lock:
+        job = _route_jobs.get(job_id)
+        if not job:
+            raise HTTPException(404, "計算ジョブが見つかりません。再度ルート生成してください。")
+        return {key: value for key, value in job.items() if key != "created_at"}
 
 
 @app.post("/api/download")

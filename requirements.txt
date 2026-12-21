@@ -7,3 +7,4 @@ numpy==2.2.5
 opencv-python-headless==4.11.0.86
 osmnx==2.0.2
 gpxpy==1.6.2
+scikit-learn==1.7.2

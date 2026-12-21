@@ -66,3 +66,8 @@ git push -u origin main
 
 - 地図データ: © OpenStreetMap contributors
 - 画像検索: Wikimedia Commons。各画像のライセンス・作者情報は個別に確認してください。
+
+
+### Wikimedia Commons API
+
+RenderのEnvironmentに `WIKIMEDIA_CONTACT` を設定してください。値は連絡可能なメールアドレス、またはプロジェクトの公開URLにします。画像取得時はCommons APIからサムネイルURLを再取得し、トラッキング用 `utm_*` パラメータを除去して取得します。

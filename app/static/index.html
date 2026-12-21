@@ -117,7 +117,7 @@
   async function selectCandidate(item, card){
     document.querySelectorAll('.candidate').forEach(x=>x.classList.remove('selected')); card.classList.add('selected');
     setStatus('画像から輪郭を抽出しています…'); selectedImage=item;
-    const fd=new FormData(); fd.append('url',item.url);
+    const fd=new FormData(); fd.append('title',item.title);
     try { const r=await fetch('/api/shape/from-url',{method:'POST',body:fd}); if(!r.ok) throw new Error(await parseError(r)); showShape(await r.json()); }
     catch(e){setStatus('画像処理エラー：'+e.message)}
   }

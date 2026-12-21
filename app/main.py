@@ -7,7 +7,7 @@ import re
 import tempfile
 import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit, parse_qsl, urlencode
 import base64
 
 import cv2
@@ -24,7 +24,15 @@ from PIL import Image, ImageOps
 
 APP_DIR = os.path.dirname(__file__)
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
-USER_AGENT = "GPSArtPlanner/0.1 (hobby project; contact: add-your-email@example.com)"
+# Wikimedia asks API clients to identify themselves and provide a real contact.
+# Set WIKIMEDIA_CONTACT in Render (email address or project URL) before public use.
+WIKIMEDIA_CONTACT = os.getenv("WIKIMEDIA_CONTACT", "https://commons.wikimedia.org/wiki/Commons:API")
+USER_AGENT = f"GPSArtPlanner/0.2 ({WIKIMEDIA_CONTACT})"
+COMMONS_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Referer": "https://commons.wikimedia.org/",
+    "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+}
 
 app = FastAPI(title="GPS Art Planner", version="0.1.0")
 app.mount("/static", StaticFiles(directory=os.path.join(APP_DIR, "static")), name="static")
@@ -48,7 +56,7 @@ def commons_api(params: dict[str, Any]) -> dict[str, Any]:
     params.update({"action": "query", "format": "json", "origin": "*"})
     try:
         r = requests.get("https://commons.wikimedia.org/w/api.php", params=params,
-                         headers={"User-Agent": USER_AGENT}, timeout=20)
+                         headers=COMMONS_HEADERS, timeout=20)
         r.raise_for_status()
         return r.json()
     except requests.RequestException as e:
@@ -215,17 +223,59 @@ async def shape_upload(file: UploadFile = File(...)) -> dict[str, Any]:
     return {"points": points.tolist(), "preview": base64.b64encode(preview).decode("ascii")}
 
 
+def clean_commons_url(url: str) -> str:
+    """Remove tracking parameters; keep functional query parameters if any."""
+    parts = urlsplit(url)
+    query = [(k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True)
+             if not k.lower().startswith("utm_")]
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(query), ""))
+
+
+def download_commons_file(title: str) -> bytes:
+    """Resolve a Commons file title via the API and download its thumbnail."""
+    title = title.strip()
+    if not title.startswith("File:") or len(title) > 300:
+        raise HTTPException(400, "Wikimedia CommonsのFileタイトルが不正です")
+
+    image_data = commons_api({
+        "titles": title,
+        "prop": "imageinfo",
+        "iiprop": "url|mime",
+        "iiurlwidth": 1200,
+    })
+    pages = (image_data.get("query") or {}).get("pages") or {}
+    page = next(iter(pages.values()), {})
+    info = (page.get("imageinfo") or [{}])[0]
+    mime = info.get("mime", "")
+    if not mime.startswith("image/"):
+        raise HTTPException(415, "このファイル形式は画像として処理できません")
+
+    # Prefer the API-generated thumbnail; fall back to the original file URL.
+    candidates = [info.get("thumburl"), info.get("url")]
+    last_error = None
+    for candidate in candidates:
+        if not candidate:
+            continue
+        parsed = urlparse(candidate)
+        if parsed.scheme != "https" or parsed.hostname != "upload.wikimedia.org":
+            continue
+        candidate = clean_commons_url(candidate)
+        try:
+            with requests.get(candidate, headers=COMMONS_HEADERS, timeout=30, stream=True) as r:
+                r.raise_for_status()
+                data = r.raw.read(MAX_IMAGE_BYTES + 1)
+            if len(data) > MAX_IMAGE_BYTES:
+                raise HTTPException(413, "画像は8MB以下にしてください")
+            return data
+        except requests.RequestException as e:
+            last_error = e
+            continue
+    raise HTTPException(502, f"Wikimedia Commonsの画像を取得できませんでした: {last_error}")
+
+
 @app.post("/api/shape/from-url")
-def shape_from_url(url: str = Form(...)) -> dict[str, Any]:
-    parsed = urlparse(url)
-    if parsed.scheme != "https" or parsed.hostname not in {"upload.wikimedia.org", "commons.wikimedia.org"}:
-        raise HTTPException(400, "Wikimedia Commonsの画像URLのみ利用できます")
-    try:
-        r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=20, stream=True)
-        r.raise_for_status()
-        data = r.raw.read(MAX_IMAGE_BYTES + 1)
-    except requests.RequestException as e:
-        raise HTTPException(502, f"画像を取得できません: {e}")
+def shape_from_url(title: str = Form(...)) -> dict[str, Any]:
+    data = download_commons_file(title)
     points, preview = image_to_shape(data)
     return {"points": points.tolist(), "preview": base64.b64encode(preview).decode("ascii")}
 

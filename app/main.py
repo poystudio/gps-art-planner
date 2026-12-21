@@ -60,6 +60,131 @@ OVERPASS_ENDPOINTS = [
 ]
 _overpass_lock = threading.Lock()
 
+# Geocoding cache and lock. Photon is tried first because the public Nominatim
+# endpoint may rate-limit or reject requests from shared cloud hosting IPs.
+_geocode_cache: dict[str, tuple[float, tuple[float, float]]] = {}
+_geocode_lock = threading.Lock()
+_geocode_last_nominatim = 0.0
+GEOCODER_USER_AGENT = os.getenv(
+    "GEOCODER_USER_AGENT",
+    "GPSArtPlanner/0.3 (community GPS art route planner)"
+)
+GEOCODER_HEADERS = {
+    "User-Agent": GEOCODER_USER_AGENT,
+    "Accept": "application/json",
+}
+
+
+def geocode_center(query: str) -> tuple[float, float]:
+    """Resolve a place with Photon first, then Nominatim; accept explicit lat,lon.
+
+    Returns (latitude, longitude). Results are cached in process memory for 7 days.
+    """
+    global _geocode_last_nominatim
+    query = query.strip()[:160]
+    if not query:
+        raise ValueError("地域を入力してください")
+
+    # Allow a precise coordinate pair to bypass third-party geocoding entirely.
+    match = re.fullmatch(r"\s*(-?\d+(?:\.\d+)?)\s*[,， ]\s*(-?\d+(?:\.\d+)?)\s*", query)
+    if match:
+        lat, lon = float(match.group(1)), float(match.group(2))
+        if -90 <= lat <= 90 and -180 <= lon <= 180:
+            return lat, lon
+        raise ValueError("緯度・経度の範囲が不正です")
+
+    cache_key = query.casefold()
+    cached = _geocode_cache.get(cache_key)
+    if cached and time.time() - cached[0] < 7 * 24 * 3600:
+        return cached[1]
+
+    errors: list[str] = []
+    with _geocode_lock:
+        # Photon: no API key required. Prefer a Japanese result when available.
+        try:
+            response = requests.get(
+                "https://photon.komoot.io/api/",
+                params={"q": query, "limit": 5, "lang": "ja"},
+                headers=GEOCODER_HEADERS,
+                timeout=15,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            features = (payload or {}).get("features") or []
+            if features:
+                japan_features = [
+                    f for f in features
+                    if str((f.get("properties") or {}).get("country", "")).lower() in ("japan", "日本")
+                ]
+                chosen = (japan_features or features)[0]
+                coords = (chosen.get("geometry") or {}).get("coordinates") or []
+                if len(coords) >= 2:
+                    lon, lat = float(coords[0]), float(coords[1])
+                    if -90 <= lat <= 90 and -180 <= lon <= 180:
+                        result = (lat, lon)
+                        _geocode_cache[cache_key] = (time.time(), result)
+                        return result
+            errors.append("Photon: 該当する場所が見つかりません")
+        except Exception as e:
+            errors.append(f"Photon: {type(e).__name__}: {str(e)[:240]}")
+
+        # Open-Meteo geocoding is a second independent provider. It is best
+        # suited to cities/towns and helps when Photon is unavailable. It does
+        # not require an API key. Station-level queries may resolve to the city.
+        try:
+            response = requests.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": query, "count": 10, "language": "ja", "format": "json"},
+                headers=GEOCODER_HEADERS,
+                timeout=12,
+            )
+            response.raise_for_status()
+            payload = response.json()
+            results = (payload or {}).get("results") or []
+            if results:
+                jp_results = [
+                    item for item in results
+                    if str(item.get("country_code", "")).upper() == "JP"
+                    or str(item.get("country", "")).lower() in ("japan", "日本")
+                ]
+                chosen = (jp_results or results)[0]
+                lat, lon = float(chosen["latitude"]), float(chosen["longitude"])
+                if -90 <= lat <= 90 and -180 <= lon <= 180:
+                    result = (lat, lon)
+                    _geocode_cache[cache_key] = (time.time(), result)
+                    return result
+            errors.append("Open-Meteo: 該当する場所が見つかりません")
+        except Exception as e:
+            errors.append(f"Open-Meteo: {type(e).__name__}: {str(e)[:240]}")
+
+        # Nominatim fallback. Respect its public-service usage policy by
+        # serializing requests and keeping at least one second between calls.
+        try:
+            wait = 1.05 - (time.time() - _geocode_last_nominatim)
+            if wait > 0:
+                time.sleep(wait)
+            response = requests.get(
+                "https://nominatim.openstreetmap.org/search",
+                params={"q": query, "format": "jsonv2", "limit": 1, "accept-language": "ja"},
+                headers=GEOCODER_HEADERS,
+                timeout=15,
+            )
+            _geocode_last_nominatim = time.time()
+            response.raise_for_status()
+            results = response.json()
+            if results:
+                lat, lon = float(results[0]["lat"]), float(results[0]["lon"])
+                if -90 <= lat <= 90 and -180 <= lon <= 180:
+                    result = (lat, lon)
+                    _geocode_cache[cache_key] = (time.time(), result)
+                    return result
+            errors.append("Nominatim: 該当する場所が見つかりません")
+        except Exception as e:
+            _geocode_last_nominatim = time.time()
+            errors.append(f"Nominatim: {type(e).__name__}: {str(e)[:300]}")
+
+    raise ValueError("場所を検索できませんでした。駅名・市町村名を変えるか、緯度,経度を直接入力してください。詳細: " + " | ".join(errors))
+
 
 @app.get("/", response_class=HTMLResponse)
 def index() -> str:
@@ -463,7 +588,7 @@ def generate_route(
     except Exception:
         raise HTTPException(400, "図形データが不正です。画像を選び直してください")
     try:
-        center_lat, center_lon = ox.geocoder.geocode(center)
+        center_lat, center_lon = geocode_center(center)
     except Exception as e:
         raise HTTPException(404, f"地域を検索できませんでした: {e}")
 

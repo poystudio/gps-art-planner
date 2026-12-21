@@ -81,3 +81,14 @@ RenderのEnvironmentに `WIKIMEDIA_CONTACT` を設定してください。値は
 - More shape scales are tested, and failed generation returns diagnostic counts and query radius.
 
 Note: undirected routing is a planning approximation. Verify pedestrian access, private paths, gates, and local restrictions before walking.
+
+
+## Geocoding improvements (fix4)
+
+- Replaced the OSMnx default geocoder call with explicit provider fallback: Photon → Open-Meteo Geocoding → Nominatim.
+- Photon is preferred for specific places such as railway stations; Open-Meteo is a backup for cities and towns.
+- Geocoding results are cached in process memory for 7 days.
+- Nominatim is used only as a last resort, with a descriptive User-Agent and at least one second between requests.
+- The location field also accepts direct `latitude,longitude` input (for example `35.3190,139.5500`), bypassing geocoding providers.
+
+If a station name cannot be resolved by Open-Meteo, use a nearby city/town name or enter coordinates directly.

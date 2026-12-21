@@ -55,7 +55,8 @@
     <hr style="border:0;border-top:1px solid var(--line);margin:18px 0" />
     <h2>2. 歩く条件</h2>
     <label for="center">地域・中心地点</label>
-    <input id="center" type="text" value="鎌倉駅, 神奈川県" />
+    <input id="center" type="text" value="鎌倉駅, 神奈川県" placeholder="例：鎌倉駅, 神奈川県 または 35.3190,139.5500" />
+    <small class="hint">地名検索が失敗する場合は「緯度,経度」を直接入力できます。</small>
     <label for="distance">目標距離（km）</label>
     <input id="distance" type="number" min="2" max="25" step="0.5" value="10" />
     <p class="hint">MVPでは2～25km。ルート距離は道路網の形状によって目標値と異なる場合があります。</p>

@@ -606,7 +606,7 @@ def generate_route(
     # Try a wider range of shape scales. Use an undirected pedestrian graph so
     # a one-way tagging artifact does not prevent closing the outline.
     candidates = []
-    failures = {"too_few_snapped_nodes": 0, "disconnected_path": 0}
+    failures = {"no_connected_loop": 0, "too_short": 0}
     for factor in factors:
         scale = base * factor
         nodes = route_for_scale(G, arr, center_lat, center_lon, scale)
@@ -618,7 +618,7 @@ def generate_route(
             else:
                 failures["too_short"] = failures.get("too_short", 0) + 1
         else:
-            failures["no_connected_loop"] += 1
+            failures["no_connected_loop"] = failures.get("no_connected_loop", 0) + 1
     if not candidates:
         raise HTTPException(
             422,

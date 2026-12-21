@@ -92,3 +92,13 @@ Note: undirected routing is a planning approximation. Verify pedestrian access, 
 - The location field also accepts direct `latitude,longitude` input (for example `35.3190,139.5500`), bypassing geocoding providers.
 
 If a station name cannot be resolved by Open-Meteo, use a nearby city/town name or enter coordinates directly.
+
+
+## v5: HTTP 500 (KeyError: no_connected_loop) 修正
+
+ルート候補が見つからない場合の失敗カウンター初期化に不足があり、
+`failures["no_connected_loop"]` の加算時に KeyError が発生していました。
+`no_connected_loop` を初期化し、カウンター更新も `.get()` を使う形に修正しています。
+
+これにより、該当ケースはHTTP 500ではなく、既存のHTTP 422による
+「道路データは取得できたが輪郭ルートを作れない」という診断メッセージになります。

@@ -595,25 +595,46 @@ def route_shape_deviation(G: nx.MultiGraph, nodes: list[int], outline_xy: np.nda
 
 
 
+
+def _resample_closed_outline(shape: np.ndarray, count: int = 16) -> np.ndarray:
+    """Resample a closed normalized outline at equal arc-length intervals."""
+    points = np.asarray(shape, dtype=np.float64)
+    closed = np.vstack([points, points[0]])
+    lengths = np.linalg.norm(np.diff(closed, axis=0), axis=1)
+    cumulative = np.concatenate([[0.0], np.cumsum(lengths)])
+    perimeter = float(cumulative[-1])
+    if perimeter <= 1e-9:
+        raise ValueError("輪郭の周長がゼロです")
+    targets = np.linspace(0.0, perimeter, count, endpoint=False)
+    sampled = []
+    for distance in targets:
+        idx = int(np.searchsorted(cumulative, distance, side="right") - 1)
+        idx = min(idx, len(points) - 1)
+        segment_len = float(lengths[idx])
+        t = 0.0 if segment_len <= 1e-12 else (distance - cumulative[idx]) / segment_len
+        sampled.append(closed[idx] * (1.0 - t) + closed[idx + 1] * t)
+    return np.asarray(sampled, dtype=np.float64)
+
+
 def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
                     center_lon: float, scale_m: float,
                     rotation_rad: float = 0.0) -> tuple[list[int] | None, dict[str, Any]]:
-    """Build a closed road trail without repeating road segments.
-
-    Junction nodes may be revisited (a normal property of a one-stroke trail),
-    but an already-used road segment is not allowed to be traversed again.
-    """
+    """Route a simplified closed outline without traversing any road edge twice."""
+    # Reduce 66 image samples to 16 equal-distance waypoints. Crucially, all
+    # subsequent snapping and segment scoring use this same resampled array.
+    route_shape = _resample_closed_outline(shape, count=16)
     diag: dict[str, Any] = {
         "scale_m": round(float(scale_m), 1),
         "rotation_deg": round(math.degrees(rotation_rad), 1),
         "shape_points": int(len(shape)),
+        "route_waypoints": int(len(route_shape)),
         "snapped_points": 0,
         "unique_nodes": 0,
         "status": "unknown",
     }
     m_per_lat = 111_320.0
     m_per_lon = 111_320.0 * max(0.1, math.cos(math.radians(center_lat)))
-    target_xy = _outline_xy(shape, scale_m, rotation_rad)
+    target_xy = _outline_xy(route_shape, scale_m, rotation_rad)
     lons = center_lon + target_xy[:, 0] / m_per_lon
     lats = center_lat + target_xy[:, 1] / m_per_lat
     diag["outline_bbox"] = {
@@ -630,53 +651,51 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
         diag["exception"] = f"{type(e).__name__}: {str(e)[:250]}"
         return None, diag
 
-    # Collapse only consecutive duplicate snaps. A non-consecutive repeated
-    # node can represent a legitimate street junction visited from another side.
-    ordered = []
-    for node in snapped:
-        if not ordered or node != ordered[-1]:
-            ordered.append(node)
-    if len(ordered) > 1 and ordered[-1] == ordered[0]:
-        ordered.pop()
-    diag["unique_nodes"] = len(set(ordered))
-    diag["waypoint_count"] = len(ordered)
-    if len(ordered) < 5:
-        diag["status"] = "too_few_snap_nodes"
+    # Preserve waypoint-to-segment correspondence: do not delete/reindex
+    # samples. Adjacent equal snaps are allowed and simply form zero-length legs.
+    diag["unique_nodes"] = len(set(snapped))
+    if len(set(snapped)) < 5:
+        diag["status"] = "too_few_unique_snap_nodes"
         return None, diag
 
     used_edges: set[tuple[int, int]] = set()
     full: list[int] = []
-    repeated_edge_count = 0
+    for index in range(len(snapped)):
+        start_node = snapped[index]
+        end_node = snapped[(index + 1) % len(snapped)]
+        if start_node == end_node:
+            diag["status"] = "collapsed_waypoint_leg"
+            diag["failed_leg"] = index
+            return None, diag
 
-    for index in range(len(ordered)):
-        a = ordered[index]
-        b = ordered[(index + 1) % len(ordered)]
         seg_a = target_xy[index]
         seg_b = target_xy[(index + 1) % len(target_xy)]
 
-        def outline_segment_weight(u: int, v: int, edge_data: dict) -> float:
+        def segment_weight(u: int, v: int, edge_data: dict) -> float:
             edge_items = edge_data.values() if edge_data and all(
                 isinstance(value, dict) for value in edge_data.values()
             ) else [edge_data]
             mx = ((float(G.nodes[u]["x"]) + float(G.nodes[v]["x"])) / 2 - center_lon) * m_per_lon
             my = ((float(G.nodes[u]["y"]) + float(G.nodes[v]["y"])) / 2 - center_lat) * m_per_lat
             deviation = _point_segment_distance(mx, my, *seg_a, *seg_b)
-            pair = (min(u, v), max(u, v))
-            reuse_penalty = 1e9 if pair in used_edges else 0.0
-            return min(
-                float(attrs.get("length", 1.0)) + 2.0 * deviation + reuse_penalty
-                for attrs in edge_items
-            )
+            return min(float(attrs.get("length", 1.0)) + 2.0 * deviation
+                       for attrs in edge_items)
 
+        # Exclude previously used undirected road segments entirely. Unlike a
+        # large penalty, this guarantees a chosen leg cannot reuse a prior edge.
+        H = nx.subgraph_view(
+            G,
+            filter_edge=lambda u, v, k, used=used_edges:
+                (min(u, v), max(u, v)) not in used,
+        )
         try:
-            # Do not remove visited nodes from the graph: doing so fragments the
-            # road network and was the direct cause of v9's NetworkXNoPath errors.
-            # Instead, penalize reuse of road segments, while allowing junctions
-            # to be crossed or revisited without drawing the same street twice.
-            part = nx.shortest_path(G, a, b, weight=outline_segment_weight, method="dijkstra")
+            part = nx.shortest_path(
+                H, start_node, end_node, weight=segment_weight, method="dijkstra"
+            )
         except (nx.NetworkXNoPath, nx.NodeNotFound) as e:
-            diag["status"] = "path_not_found"
+            diag["status"] = "no_unused_edge_path"
             diag["failed_leg"] = int(index)
+            diag["used_edges"] = len(used_edges)
             diag["exception"] = f"{type(e).__name__}: {str(e)[:180]}"
             return None, diag
         except Exception as e:
@@ -688,22 +707,21 @@ def route_for_scale(G: nx.MultiGraph, shape: np.ndarray, center_lat: float,
         for u, v in zip(part[:-1], part[1:]):
             pair = (min(u, v), max(u, v))
             if pair in used_edges:
-                repeated_edge_count += 1
+                diag["status"] = "internal_edge_reuse"
+                diag["failed_leg"] = int(index)
+                return None, diag
             used_edges.add(pair)
         full.extend(part if not full else part[1:])
 
-    diag["repeated_edge_count"] = repeated_edge_count
     if len(full) < 6 or full[0] != full[-1]:
         diag["status"] = "not_closed"
-        return None, diag
-    if repeated_edge_count:
-        diag["status"] = "repeated_road_segment"
         return None, diag
 
     deviation = route_shape_deviation(G, full, target_xy, center_lat, center_lon)
     diag["shape_deviation_mean_m"] = round(deviation["mean_m"], 1)
     diag["shape_deviation_p90_m"] = round(deviation["p90_m"], 1)
     diag["route_nodes"] = len(full)
+    diag["used_road_edges"] = len(used_edges)
     diag["status"] = "ok"
     return full, diag
 
